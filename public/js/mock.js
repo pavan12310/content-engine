@@ -2,8 +2,10 @@
 const S = { evalN: 0 };
 const urls = (p, n) => { const a = [...p.matchAll(/- (https?:\/\/\S+) \|/g)].map(m => m[1]); return (a.length ? a : [...p.matchAll(/"(https?:\/\/[^"]+)"/g)].map(m => m[1])).slice(0, n); };
 export async function mockResponse(task, prompt) {
+  if (globalThis.__CE_RECORD) globalThis.__CE_RECORD.push({ task, prompt });   // Demo mode only: lets tests see what the AI was sent
+
   await new Promise(r => setTimeout(r, 150));
-  const u = urls(prompt, 8), kwm = prompt.match(/(?:keyword|KEYWORD):?\s*"([^"]+)"/) || prompt.match(/Primary keyword: "([^"]+)"/), kw = kwm ? kwm[1] : "example keyword";
+  const u = urls(prompt, 8), kwm = prompt.match(/(?:keyword|KEYWORD):?\s*"([^"]+)"/) || prompt.match(/Primary keyword: "([^"]+)"/), kw = (kwm ? kwm[1] : "example keyword").replace(/^how to /i, "");   // "How to ${kw}" templates below
   if (task === "strategy") return { summary: "Demo summary of the site.", fit_score: 6, strengths: ["Product pages are detailed."],
     risks: [{ issue: "Large templated section", evidence: "/tutorials", severity: "high", fix: "Prune off-topic tutorials" }],
     section_review: [{ section: "/blog", verdict: "keep", reason: "On-topic" }], pages_to_improve: u[0] ? [{ url: u[0], why: "Thin", what_to_add: "Examples" }] : [],
@@ -14,6 +16,8 @@ export async function mockResponse(task, prompt) {
   if (task === "satisfaction") return { user_problem: "Needs to do X", user_goal: "Finish X today", why_now: "Deadline", knowledge_level: "beginner", expected_answer: "Steps plus example",
     required_information: ["steps", "example"], action_after_reading: "Complete X", best_format: "guide", format_reason: "",
     question_map: { primary: `How to ${kw}?`, supporting: ["What do I need?"], decision: ["Which tool?"], action: ["How do I start?"] }, next_questions: [{ question: "How long does it take?", own_page: false }], trust_needs: ["screenshots"] };
+  if (task === "edit_sections") { const hs = [...(prompt.split("SECTIONS TO EDIT")[1] || "").split("How to edit:")[0].matchAll(/^- "(.+?)": /gm)].map(m => m[1]);
+    return { sections: hs.map(h => ({ heading: h, markdown: (h === "__intro__" ? "" : `## ${h}\n\n`) + `For example, a support team at a 40-person company recorded its password-reset flow once in Chrome and published it the same day. Open Settings > Recording, set the resolution to 1080p and press Record.\n\n1. Pick the browser tab you want to capture.\n2. Walk through the task once, at normal speed.\n3. Trim the first 5 seconds and publish.\n\nMost of the time goes on step 2: about 4 minutes for a 10-step task. [ADD EXAMPLE: one of your own recordings]` })), title_tag: "", meta_description: "", faqs: [], summary: "Replaced vague sentences with steps and an example." }; }
   if (task === "repair_sections") { const page = (prompt.split('THE PAGE:\n"""\n')[1] || "").split('\n"""')[0]; const h = (page.match(/^## (?!#).+$/m) || ["## Step 1"])[0].slice(3);
     return { sections: [{ heading: h, markdown: `## ${h}\n\nRewritten to fix the problems: this section now gives a concrete worked example with the exact steps, and a short checklist.\n\n- First check\n- Second check\n\n${"Extra practical detail for the reader with a specific example. ".repeat(10).trim()}\n\n[ADD SCREENSHOT: the result]` },
       { heading: "Common mistakes to avoid", markdown: `## Common mistakes to avoid\n\n${"A specific mistake people make and how to avoid it, with a short example. ".repeat(8).trim()}` }], title_tag: "", meta_description: "", faqs: [], summary: "Fixed one section and added a missing one." }; }
@@ -100,6 +104,7 @@ export async function mockResponse(task, prompt) {
           { keyword: "how to make a product demo video", title_idea: "How to Make a Product Demo Video", intent: "how_to", page_type: "how_to_guide", funnel: "consideration", angle: "Step by step", information_gain: "Screenshots", evidence: [{ type: "judgement", detail: "Core use case" }], priority: "medium", is_pillar: false }] }] };
   if (task === "page_meta") return { title_tag: `How to ${kw}: A Practical Guide`.slice(0, 60), meta_description: `Learn how to ${kw} step by step, with examples, a checklist and the mistakes to avoid. Practical guidance from a team that does it daily.`.slice(0, 158),
     slug: kw.toLowerCase().split(/\s+/).slice(0, 6).join("-"), h1: `How to ${kw}`, intro: `To ${kw}, plan the steps, record them once and turn the recording into a guide your team can follow. This takes most teams under an hour.\n\nThis guide walks through each step with examples and a checklist.` };
+  if (task === "sentence") return /CUT/.test(prompt) && /Nothing/.test(prompt) ? "CUT" : "Open Settings > Recording and set the resolution to 1080p before you press Record.";
   if (task === "section") { const h = (prompt.match(/^YOUR SECTION \(#(\d+)\): "## (.+)"$/m) || [0, "1", "Section"]); const n = +h[1];
     const fixing = prompt.startsWith("Rewrite");
     const link = (prompt.match(/\]\((https?:\/\/[^)\s]+)\)/) || [])[1];
@@ -143,6 +148,11 @@ export async function mockResponse(task, prompt) {
       question_headings: [{ from: "Features", to: "What can you do with it?" }, { from: "Pricing", to: "How much does it cost?" }], facts_to_add: ["How long a typical recording takes to turn into a guide", "Which languages the voiceover supports"] }; }
   if (task === "alt_text") { const rows = [...prompt.matchAll(/^(\d+)\. file: ([^|]+)\|/gm)];
     return { alts: rows.map(m => ({ n: +m[1], alt: `${m[2].trim().replace(/\.[a-z0-9]+$/i, "").replace(/[-_]+/g, " ")} shown in the product interface`.slice(0, 90), check: true })) }; }
+  if (task === "learn_rules") return { rules: ["Open with the answer in one short sentence.", "Use second person (you) and active voice."] };
+  if (task === "title_options") return { options: [{ title: "How to Record Your Screen on a Mac (3 Free Ways)", description: "Record your Mac screen with the Screenshot toolbar, QuickTime or Trupeer. Step-by-step instructions, audio tips and how to share the recording.", angle: "number" },
+    { title: "Record Your Mac Screen With Audio: Step-by-Step Guide", description: "Learn to record your Mac screen with sound in minutes. Covers keyboard shortcuts, recording one window, adding your voice and trimming the video.", angle: "direct answer" },
+    { title: "Mac Screen Recording for Training Videos and SOPs, a Practical Guide for Teams Who Document Processes", description: "For teams documenting processes.", angle: "who it's for" }] };
+  if (task === "find_sources") return { sources: [{ url: "https://en.wikipedia.org/wiki/Screencast", title: "Screencast", why: "overview" }, { url: "https://support.apple.com/en-us/102618", title: "Record the screen on your Mac", why: "official guide" }, { url: "https://www.techsmith.com/blog/how-to-record-your-screen/", title: "How to record your screen", why: "popular guide" }] };
   if (task === "edit_text") { const t = (prompt.split('TEXT TO EDIT:\n"""\n')[1] || "").split('\n"""')[0]; const task2 = (prompt.match(/^TASK: (.*)$/m) || [])[1] || "";
     return /half as long/.test(task2) ? t.split(/(?<=[.!?])\s+/).slice(0, Math.max(1, Math.ceil(t.split(/(?<=[.!?])\s+/).length / 2))).join(" ") : /bulleted list/.test(task2) ? t.split(/(?<=[.!?])\s+/).map(x => `- ${x}`).join("\n") : `${t} (edited: ${task2.split(/[.;]/)[0].toLowerCase()})`; }
   if (task === "change_page") { const md = (prompt.split('THE CURRENT PAGE (Markdown):\n"""\n')[1] || "").split('\n"""\nRules:')[0]; const parts = md.split(/\n\n/);

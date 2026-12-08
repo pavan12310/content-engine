@@ -33,7 +33,7 @@ const publishfn = (await import("../netlify/functions/publish.mjs")).default;   
 const crawlbatch = (await import("../netlify/functions/crawl-batch.mjs")).default;   // /api/crawl-batch
 const FN = { "/api/crawl-batch": crawlbatch, "/api/publish": publishfn, "/api/suggest": suggestfn, "/api/framer": framerfn, "/api/monitor": monitorapi, "/api/notify": notifyfn, "/api/redirects": redirectsfn, "/api/wayback": waybackfn, "/api/bing": bingfn, "/api/indexnow": indexnow, "/api/sync": sync, "/api/search": search, "/api/auth": auth, "/api/report": reports, "/api/cms": cms, "/api/gsc": gscfn, "/api/gsc/callback": gscfn };
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const root = path.join(repo, "public");
+const root = path.join(repo, process.env.SITE_ROOT || "public");   // SITE_ROOT=dist serves the built version
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml" };
 const port = Number(process.argv[2] || 8888);
 // same security headers as netlify.toml, so problems show up locally too
@@ -63,6 +63,7 @@ http.createServer(async (req, res) => {
     res.writeHead(r.status, Object.fromEntries(r.headers)); res.end(Buffer.from(await r.arrayBuffer())); return;
   }
   let f = path.join(root, decodeURIComponent(u.pathname)); if (u.pathname.endsWith("/")) f = path.join(f, "index.html");
+  else if (!path.extname(f) && fs.existsSync(f + ".html")) f += ".html";   // pretty addresses, like Netlify: /app serves app.html
   if (!f.startsWith(root) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); res.end("not found"); return; }
   res.writeHead(200, { ...headers, "content-type": types[path.extname(f)] || "application/octet-stream" }); fs.createReadStream(f).pipe(res);
 }).listen(port, () => console.log(`Content Engine preview: http://localhost:${port}`));

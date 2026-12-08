@@ -8,6 +8,12 @@ import * as SYNC from "./sync.js";
 import * as AUTH from "./auth.js";
 import * as WS from "./websearch.js";
 import * as CMS from "./cms.js";
+import * as SP from "./specific.js";
+import { runTour, tourDone } from "./tour.js";
+import * as BK from "./backup.js";
+import { HELP, helpHtml } from "./help.js";
+import("./services.js").then(S=>S.restoreProvider&&S.restoreProvider()).catch(()=>{});   // a comparison interrupted by a reload: back to your usual AI
+import { detectLang as langOfText } from "./lang.js";
 import * as KD from "./kwdata.js";
 import * as GSCC from "./gscconn.js";
 import * as SPEED from "./speed.js";
@@ -70,6 +76,16 @@ function ring(v,o={}){
    <circle cx="32" cy="32" r="${r}" fill="none" stroke="${col}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${C*val/100} ${C}" transform="rotate(-90 32 32)"/>
    <text x="32" y="37" text-anchor="middle" style="font:700 15px 'Bricolage Grotesque',system-ui,sans-serif;fill:var(--ink)">${o.text??val}</text></svg>`;
 }
+// several lines over the same weeks (0-100%), with a legend; gaps where a week has no data
+function multiLine(weeks,series){ const W=560,H=190,L=34,B=24,T=10,R=10,cols=["var(--c1)","var(--c2)","var(--c3)","var(--c4)","var(--c6)","var(--c5)"];
+  const x=i=>L+(weeks.length<2?0:i*(W-L-R)/(weeks.length-1)), y=v=>T+(H-T-B)*(1-v/100);
+  const path=vals=>{ let d="",pen=false; vals.forEach((v,i)=>{ if(v==null){pen=false;return;} d+=`${pen?"L":"M"}${x(i).toFixed(1)},${y(v).toFixed(1)} `; pen=true; }); return d; };
+  const lab=w=>new Date(w+"T00:00:00Z").toLocaleDateString(undefined,{day:"numeric",month:"short",timeZone:"UTC"}), step=Math.ceil(weeks.length/6);
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(series.map(s=>`${s.name}: ${s.values.map(v=>v==null?"no data":v+"%").join(", ")}`).join("; "))}">
+    ${[0,25,50,75,100].map(v=>`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--soft-line)"/><text class="ax" x="${L-6}" y="${y(v)+4}" text-anchor="end">${v}%</text>`).join("")}
+    ${weeks.map((w,i)=>i%step&&i!==weeks.length-1?"":`<text class="ax" x="${x(i)}" y="${H-6}" text-anchor="${i===weeks.length-1?"end":i===0?"start":"middle"}">${esc(lab(w))}</text>`).join("")}
+    ${series.map((s,k)=>`<path d="${path(s.values)}" fill="none" stroke="${cols[k%cols.length]}" stroke-width="${s.bold?3:2}" stroke-linejoin="round"/>${s.values.map((v,i)=>v==null?"":`<circle cx="${x(i)}" cy="${y(v)}" r="${s.bold?3.5:2.5}" fill="${cols[k%cols.length]}"><title>${esc(s.name)} · ${esc(lab(weeks[i]))}: ${v}%</title></circle>`).join("")}`).join("")}</svg>
+    <div class="row" style="gap:12px;margin-top:6px;font-size:13px">${series.map((s,k)=>`<span style="display:inline-flex;align-items:center;gap:6px"><i style="width:14px;height:3px;border-radius:2px;background:${cols[k%cols.length]}"></i>${esc(s.name)}${(v=>v==null?"":` <b>${v}%</b>`)([...s.values].reverse().find(v=>v!=null))}</span>`).join("")}</div>`; }
 function columns(items,o={}){
   if(!items.length) return "";
   const W=560,H=190,pad=30,max=Math.max(...items.map(i=>i.value),1),bw=Math.min(56,(W-pad*2)/items.length*0.6),step=(W-pad*2)/items.length;
@@ -80,6 +96,8 @@ function columns(items,o={}){
      <text x="${x+bw/2}" y="${H+17}" text-anchor="middle">${esc(String(i.label).slice(0,16))}</text>`}).join("")}</svg></div>`;
 }
 const emptyBox=(title,text,view,btn)=>`<div class="empty"><b>${esc(title)}</b>${esc(text)}${view?`<br><button class="btn ghost small" data-go="${view}">${esc(btn)}</button>`:""}</div>`;
+// buttons in empty screens always work, even where a screen didn't wire its own
+document.addEventListener("click",e=>{ const b=e.target.closest&&e.target.closest(".empty [data-go]"); if(b&&!b.onclick){ show(b.dataset.go); } });
 function bindGo(root){root.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>show(b.dataset.go));}
 const card=(title,sub,body)=>`<div class="panel chart-card"><h3>${esc(title)}</h3>${sub?`<p class="sub">${esc(sub)}</p>`:'<div style="height:10px"></div>'}${body}</div>`;
 
@@ -103,7 +121,7 @@ async function forYou(){ const me=myName(); if(!SITE_ID||!me) return ""; const f
     ${f.mentions.map(x=>`<div class="row" style="margin:4px 0"><span class="pill">@ mention</span> <b>${esc(x.by)}</b> on <b>${esc(x.title)}</b>: <span class="status">“${esc(x.text.slice(0,120))}”</span> <button class="btn ghost small" data-fyopen="${x.cid}">Open</button></div>`).join("")}</div>`; }
 // Home, then the "For you" box once Home has finished drawing
 async function loadHome(){ await loadHomeInner(); await renderThisWeek().catch(e=>console.warn(e)); const FY=await forYou().catch(()=>""), out=$("#home-out");
-  if(FY&&out&&!out.querySelector("[data-fy]")){ out.insertAdjacentHTML("afterbegin",`<div data-fy>${FY}</div>`); out.querySelectorAll("[data-fyopen]").forEach(b=>b.onclick=()=>openItem(+b.dataset.fyopen)); } }
+  if(FY&&out&&!out.querySelector("[data-fy]")){ const kp=out.querySelector(".grid4"); (kp||out).insertAdjacentHTML(kp?"afterend":"afterbegin",`<div data-fy>${FY}</div>`); out.querySelectorAll("[data-fyopen]").forEach(b=>b.onclick=()=>openItem(+b.dataset.fyopen)); } }
 async function loadHomeInner(){ await loadAnn();
   renderMonitorHome().catch(()=>{});
   const out=$("#home-out");
@@ -143,6 +161,7 @@ async function loadHomeInner(){ await loadAnn();
   if(mlog&&mlog.needs_attention&&Date.now()-mlog.at<8*864e5){ const n=mlog.issues.filter(i=>!i.minor).length, t=mlog.traffic;
     alerts.push(["bad",`<b>Weekly check (${esc(fmtDate(mlog.at))}):</b> ${[n?`${n} key page problem${n>1?"s":""}`:"",t&&t.change!=null&&t.change<=-20?`Google clicks ${t.change}% vs the week before`:"",mlog.overdue.length?`${mlog.overdue.length} overdue to-do${mlog.overdue.length>1?"s":""}`:"",mlog.updates.length?"a Google update":"",mlog.traffic_error?"Search Console needs reconnecting":""].filter(Boolean).join(", ")}.`,"settings","See details"]); }
   if(!LLM.isConfigured()) alerts.push(["warn","<b>Connect an AI provider</b> to write pages, check keywords and run AI answer checks.","settings","Connect AI"]);
+  { const dd=BK.daysSinceDownload(); if(items.length>=3&&(dd==null||dd>30)) alerts.push(["info",dd==null?"Your work is saved only in this browser. <b>Download a backup</b> so it survives a lost or reset computer (automatic weekly copies are kept here too).":`Your last downloaded backup is <b>${dd} days old</b>. Download a fresh one.`,"settings","Backups"]); }
   if(crawledAgo!=null&&crawledAgo>30) alerts.push(["warn",`Your website was last read <b>${crawledAgo} days ago</b>. Read it again so checks and suggestions reflect your current pages.`,"site","Read again"]);
   if(overdue.length) alerts.push(["bad",`<b>${overdue.length} to-do${overdue.length>1?"s are":" is"} overdue.</b>`,"actions","Open to-do list"]);
   if(g&&g.range){ const age=daysAgo(Date.parse(g.range.to+"T00:00:00Z")); if(age>45) alerts.push(["warn",`Your Google data ends <b>${age} days ago</b>. Upload a fresh Search Console export.`,"gsc","Upload"]); }
@@ -157,7 +176,7 @@ async function loadHomeInner(){ await loadAnn();
   const intents=Object.entries((site&&site.intent_counts)||{}).sort((a,b)=>b[1]-a[1]).map(([k,v],i)=>({label:INTENT_LABEL[k]||k,value:v,color:PAL[i%PAL.length]}));
   const otherSites=(allSites||[]).filter(x=>x.id!==SITE_ID);
   out.innerHTML=`
-   ${alerts.length?`<div class="alerts">${alerts.map(([c,t,v,b])=>`<div class="alert ${c}"><span>${t}</span><button class="btn small ${c==="bad"?"":"ghost"}" data-go="${v}">${esc(b)}</button></div>`).join("")}</div>`:""}
+   ${noticesHtml(alerts.filter(a=>a[0]!=="info"),"Needs attention")}
    ${changes.length?`<div class="panel" style="padding:14px 18px"><div class="row"><b style="font-size:14px">Since your last visit</b> <span class="status">(${esc(fmtDate(prev.at))})</span></div><div class="changes" style="margin-top:8px">${changes.map(c=>`<span>${c}</span>`).join("")}</div></div>`:""}
    <div class="grid4">
      ${kpiCard("tech",`<div class="panel kpi">${ring(ta?ta.health_score:0,{label:"site health"})}<div><div style="font-weight:600">Site health</div><div class="lbl">${ta&&ta.progress?`${ta.progress.fixed} fixed · ${ta.progress.new} new since last read`:"Pages with no serious problems"}</div></div></div>`)}
@@ -173,6 +192,7 @@ async function loadHomeInner(){ await loadAnn();
          <button data-go="library"><b>${ready}</b><span>Ready for review</span></button><button data-go="library"><b class="pass">${approved}</b><span>Approved</span></button></div>
          ${items.length?`<h3 style="font-size:14px;margin:14px 0 4px">Recent pages</h3>${items.slice(0,4).map(c=>`<div class="row" style="justify-content:space-between;flex-wrap:nowrap;padding:6px 0;border-bottom:1px solid var(--soft-line)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">${esc(c.title||c.keyword)}</span>${statusPill(c)}</div>`).join("")}`:""}`)}
    </div>
+   ${noticesHtml(alerts.filter(a=>a[0]==="info"),"Good to know")}
    <div class="grid2">
      ${card("Google clicks",g&&(g.daily||[]).length>1?`Per day · ${esc(gs.imports[0].label)} · shaded bands are Google updates`:"Upload Search Console data to see the trend",g&&(g.daily||[]).length>1?lineChart(g.daily.map(x=>({date:x.date,value:x.clicks})),{updates:g.impact||[],notes:ANN}):g?emptyBox("No daily data","Upload the full Search Console zip to see clicks per day.","gsc","Upload"):emptyBox("No Google data yet","See clicks, trends and quick wins.","gsc","Upload data"))}
      ${card("AI answers","Share of answers that mention you, per run",vs.trend&&vs.trend.length?columns(vs.trend.map(t=>({label:(t.date||"").slice(5),value:t.mention_rate})),{fmt:v=>v+"%",color:"var(--c2)"})+(vs.share_of_voice&&vs.share_of_voice.length?`<p class="status">Named most: ${esc(vs.share_of_voice.filter(e=>!e.ours).slice(0,3).map(e=>e.name).join(", "))}</p>`:""):emptyBox("No checks yet","See whether ChatGPT, Gemini or Claude recommend you.","aivis","Run a check"))}
@@ -187,10 +207,46 @@ async function loadHomeInner(){ await loadAnn();
   out.querySelectorAll("[data-hdoit]").forEach(b=>b.onclick=()=>goAction(acts.find(a=>a.id===+b.dataset.hdoit)));
   out.querySelectorAll("[data-site-switch]").forEach(b=>b.onclick=()=>{ $("#site-select").value=b.dataset.siteSwitch; $("#site-select").onchange({target:$("#site-select")}); });
 }
+// notices on Home: one calm list (a dot shows how urgent), each with the button that deals with it
+function noticesHtml(list,title){ if(!list.length) return "";
+  return `<div class="panel notices"><h2>${esc(title)}</h2>${list.map(([c,t,v,b])=>`<div class="notice ${c}"><span><span>${t}</span></span><button class="btn small ${c==="bad"?"":"ghost"}" data-go="${v}">${esc(b)}</button></div>`).join("")}</div>`; }
 function updateBadge(n){const b=$("#nav-badge");if(!b)return;b.textContent=n;b.classList.toggle("hidden",!n);}
 
 // nav
 document.querySelectorAll("nav button").forEach(b=>b.onclick=e=>{ show(b.dataset.v); if(e.detail===0){ const h=document.querySelector(`section[data-view="${b.dataset.v}"] .page-head h2`); if(h){ h.setAttribute("tabindex","-1"); h.focus({preventScroll:false}); } } });   // keyboard: move focus to the new screen's heading
+// ---------- guided tours: writing a first page, then reviewing it ----------
+const NO_TOURS=new URLSearchParams(location.search).has("nowizard");   // automated tests
+const WRITE_TOUR=[
+  {el:"#g-kw",title:"Start with the search",text:"Type the search you want this page to rank for. The engine checks whether you already have a page for it, so you don't compete with yourself."},
+  {el:"#g-intent",title:"What the searcher wants",text:"Learning, comparing, buying… This decides the shape of the page. It's filled in for you when you check a keyword first."},
+  {el:"#g-author",title:"A real author",text:"Google rewards pages written by someone with real experience. Add the name and role of the person who will review it."},
+  {el:"#g-notes",title:"Your proof",text:"Paste what only you know: numbers, customer examples, opinions, product details. The more you add, the fewer gaps you'll have to fill later."},
+  {el:"#g-findsrc",title:"Read before writing",text:"The engine searches Google and reads the pages that rank, then cites them. Preview the sources and untick any you don't trust."},
+  {el:"#g-run",title:"Write the page",text:"Planning, writing, checking and fixing all happen in one go. You can watch the text appear as it's written."}];
+const REVIEW_TOUR=[
+  {el:()=>document.querySelector("#lib-view .gate, #g-out .gate"),title:"The verdict",text:"Whether the page is ready for your review, needs work, or shouldn't be published, and why."},
+  {el:()=>document.querySelector("#lib-view .scores, #g-out .scores"),title:"Quality scores",text:"Each score has a minimum (the tick on the bar). Below it, the page is held back."},
+  {el:()=>document.querySelector("#lib-view .report-lists, #g-out .report-lists"),title:"What needs you",text:"The left list is what you need to do; the right list is what the engine already did."},
+  {el:()=>[...document.querySelectorAll("#lib-view .tabs2 button, #g-out .tabs2 button")].find(b=>b.textContent.trim()==="Edit"),title:"Edit and fill the gaps",text:"Replace each [ADD …] placeholder with real proof. Select any text to have the AI shorten, expand or rewrite it."},
+  {el:()=>document.querySelector("#lib-view .approve-box, #g-out .approve-box"),title:"Approve",text:"When it's right, approve it with your name. Approved pages can be published to your website or exported."}];
+$("#g-tour")?.addEventListener("click",()=>runTour("write",WRITE_TOUR));
+function maybeTour(id,steps){ if(NO_TOURS||READONLY||tourDone(id)||!$("#wizard")?.classList.contains("hidden")) return; setTimeout(()=>runTour(id,steps),600); }
+// help: a "How this works" button next to each screen's title opens a short help page beside the screen
+{ let back=null; const panel=$("#help-panel"), close=()=>{ panel.classList.add("hidden"); back&&back.focus(); };
+  document.querySelectorAll("section[data-view]").forEach(sec=>{ const v=sec.dataset.view, h=sec.querySelector(".page-head h2"); if(!h||!HELP[v]||h.querySelector(".help-btn")) return;
+    const b=document.createElement("button"); b.type="button"; b.className="help-btn"; b.dataset.help=v; b.textContent="How this works"; b.setAttribute("aria-label",`How ${HELP[v].title} works`); h.append(b);
+    b.onclick=()=>{ back=b; $("#help-body").innerHTML=helpHtml(v); panel.classList.remove("hidden"); $("#help-close").focus(); }; });
+  $("#help-close").onclick=close; document.addEventListener("keydown",e=>{ if(e.key==="Escape"&&!panel.classList.contains("hidden")) close(); }); }
+// phones: the menu is a drawer, opened with the Menu button and closed by choosing a screen, tapping outside or pressing Escape
+{ const tg=$("#nav-toggle"), setNav=open=>{ document.body.classList.toggle("nav-open",open); if(tg) tg.setAttribute("aria-expanded",String(open)); if(open){ const f=document.querySelector("nav button[aria-current=true]")||document.querySelector("nav button"); f&&f.focus(); } };
+  if(tg) tg.onclick=()=>setNav(!document.body.classList.contains("nav-open"));
+  $("#nav-scrim")?.addEventListener("click",()=>setNav(false));
+  document.querySelectorAll("nav button[data-v]").forEach(b=>b.addEventListener("click",()=>{ if(document.body.classList.contains("nav-open")){ setNav(false); tg&&tg.focus(); } }));
+  document.addEventListener("keydown",e=>{ if(e.key==="Escape"&&document.body.classList.contains("nav-open")){ setNav(false); tg&&tg.focus(); } }); }
+// field hints read as plain helper text under the label: "(optional: one address per line)" becomes "Optional: one address per line"
+function tidyHints(root=document){ root.querySelectorAll(".field > label:not(.check) > span").forEach(sp=>{ const t=sp.textContent.trim(), m=t.match(/^\((.+)\)$/s);
+  if(m&&!sp.children.length){ const x=m[1].trim(); sp.textContent=x.charAt(0).toUpperCase()+x.slice(1); } }); }
+tidyHints(); { let q=0; new MutationObserver(()=>{ if(q) return; q=requestAnimationFrame(()=>{ q=0; tidyHints(); }); }).observe(document.body,{subtree:true,childList:true,characterData:true}); }
 // screens reached from inside another screen highlight that screen in the sidebar
 const NAV_PARENT={keyword:"urlmap",audit:"library"};
 function navGroups(){ const out=[]; let g=null; for(const el of document.querySelectorAll("nav > *")){ if(el.classList.contains("nav-group")){ g={head:el,items:[]}; out.push(g); } else if(g&&(el.dataset.v||el.classList.contains("nav-more"))) g.items.push(el); } return out; }
@@ -205,13 +261,16 @@ function applyNav(){ let folded=[]; try{ folded=JSON.parse(localStorage.getItem(
 function show(v){const nv=NAV_PARENT[v]||v; document.querySelectorAll("nav button[data-v]").forEach(b=>b.setAttribute("aria-current",String(b.dataset.v===nv)));
   document.querySelectorAll("[data-view]").forEach(s=>s.classList.toggle("hidden",s.dataset.view!==v));
   window.scrollTo(0,0); CURRENT=v; applyNav();
+  if(["generate","chat","library","analyze"].includes(v)&&LLM.warmLocal) LLM.warmLocal().catch(()=>{});
+  if(v==="generate"&&SITE_ID) maybeTour("write",WRITE_TOUR);   // built-in AI: start an already-downloaded model before it's needed
   if(v==="home")loadHome().catch(()=>{});
-  if(v==="settings"){ setTab(SET_TAB); setStatus().catch(()=>{}); renderChatAlerts().catch(()=>{}); $("#gk-key").value=LLM.getSettings().googleKey||""; $("#bk-key").value=LLM.getSettings().bingKey||""; renderSettings();renderUsage();renderStorage().catch(()=>{});renderSearch();renderHybrid();renderMonitoring().catch(()=>{});
+  if(v==="settings"){ renderSnaps().catch(()=>{}); setTab(SET_TAB); setStatus().catch(()=>{}); renderChatAlerts().catch(()=>{}); $("#gk-key").value=LLM.getSettings().googleKey||""; $("#bk-key").value=LLM.getSettings().bingKey||""; renderSettings();renderUsage();renderStorage().catch(()=>{});renderSearch();renderHybrid();renderMonitoring().catch(()=>{});
     renderAccountPanel().then(ok=>{ if(!ok) renderSync(); });
     if(document.body.classList.contains("role-client")) document.querySelectorAll("section[data-view=settings] > .panel").forEach(p=>{ if(p.id!=="team-panel") p.classList.add("settings-ai"); }); }
   if(SITE_ID&&v==="keyword")loadRecent().catch(()=>{});
   if(SITE_ID&&v==="strategy")loadStrategy().catch(()=>{});
   if(v==="kb")loadKB().catch(e=>toast(e.message,"error"));
+  if(v==="teach")renderTeach().catch(e=>toast(e.message,"error"));
   if(v==="chat")loadChat().catch(e=>toast(e.message,"error"));
   if(v==="history")loadHistory().catch(()=>{});
   if(v==="competitors")loadCompetitors().catch(e=>toast(e.message,"error"));
@@ -251,6 +310,7 @@ async function loadSite(){
   const crawling=String(s.status).startsWith("crawling")||s.status==="new";
   ov.innerHTML=`<h2>${esc(s.name||s.url)}</h2><div class="row" style="justify-content:space-between"><p class="status ${crawling?"spin":""}" style="margin:0">${esc(s.url)} · ${s.status==="ready"?"pages read":esc(s.status)}</p>${crawling?`<button class="btn ghost small" id="site-stop">Stop reading</button>`:""}</div>
    ${s.notice?`<div class="verdict related" style="margin-top:10px">${esc(s.notice)}</div>`:""}
+   <div id="preset-box"></div>
    <details style="margin-top:12px" id="inow-box"><summary><b>Instant indexing (IndexNow)</b> <span class="status">(tell Bing and other search engines the moment pages change)</span></summary><div id="inow-form" style="margin-top:10px"></div></details>
    <details style="margin-top:12px" id="pub-box"><summary><b>Publishing</b> <span class="status">(send approved pages to WordPress as drafts)</span></summary><div id="pub-form" style="margin-top:10px"></div></details>
    <div class="row" style="margin-top:10px"><label for="site-type" class="status" style="margin:0">Type of website${s.business_type_guessed&&s.business_type?" (detected)":""}:</label>
@@ -262,6 +322,7 @@ async function loadSite(){
    <div class="block"><h3>Largest sections of the site</h3>${hbars((sm.sections||[]).slice(0,8).map(x=>({label:x[0],value:x[1]})))||"<p class='status'>Not read yet.</p>"}</div></div>
    ${(sm.repeated_title_patterns||[]).length?`<div class="block"><h3>Repeated title patterns</h3>${list(sm.repeated_title_patterns.map(x=>`"${x[0]}…" × ${x[1]}`))}</div>`:""}
    <div class="row"><button class="btn ghost" id="recrawl">Read again</button><button class="btn ghost" id="site-del">Remove this website</button></div>`;
+  renderPreset(s).catch(()=>{});
   renderPublishing(s); renderIndexNow(s).catch(()=>{});
   const stSel=$("#site-type"); if(stSel) stSel.onchange=async()=>{ await api(`/api/sites/${SITE_ID}`,{method:"PATCH",body:JSON.stringify({business_type:stSel.value})}); if(CURRENT_SITE) { CURRENT_SITE.business_type=stSel.value; renderPageTypes(); } $("#site-type-msg").textContent=BUSINESS_TYPES[stSel.value]?.ymyl?"Saved. Pages for this website will always be fact-checked and flagged for expert review.":"Saved. New pages will be written for this type of website."; };
   const stp=$("#site-stop"); if(stp) stp.onclick=async()=>{ stp.disabled=true; stp.textContent="Stopping…"; await api(`/api/sites/${SITE_ID}/stop-crawl`,{method:"POST"}); };
@@ -270,6 +331,14 @@ async function loadSite(){
 }
 
 // strategy
+// a ready-made setup (presets.js) for a website we know, such as Trupeer's
+async function renderPreset(s){ const box=$("#preset-box"); if(!box) return; const S=await import("./services.js"), sug=S.presetSuggestion(s.url); if(!sug||READONLY){ box.innerHTML=""; return; }
+  const done=!!(s.style&&s.style.tone)&&!!(s.product||"").trim();
+  box.innerHTML=`<div class="verdict clear" style="margin-top:12px"><b>${esc(sug.label)} setup${done?" (in use)":""}</b><p style="margin:4px 0 8px;font-weight:400">${done?"Your profile, writing style and knowledge base are filled in. Apply it again to add anything missing, or replace your edits with the original setup.":`This is ${esc(sug.label)}'s website. Fill in what it offers, who it's for, the writing style, product facts and documents for the knowledge base, starter keywords, competitors and writing rules in one click, so pages fit ${esc(sug.label)} from the first draft. Anything you've already filled in is kept.`}</p>
+    <div class="row"><button class="btn small" id="preset-go">${done?"Add anything missing":`Use the ${esc(sug.label)} setup`}</button>${done?`<button class="btn ghost small" id="preset-over">Replace with the original setup</button>`:""}<span class="status" id="preset-st" role="status"></span></div></div>`;
+  const run=over=>busy($(over?"#preset-over":"#preset-go"),$("#preset-st"),"Filling in…",async()=>{ const r=await api(`/api/sites/${SITE_ID}/preset`,{method:"POST",body:JSON.stringify({key:sug.key,overwrite:over})});
+    $("#preset-st").textContent=`Done: ${[r.profile.length?`${r.profile.length} profile field${r.profile.length>1?"s":""}`:"",r.style?`${r.style} style setting${r.style>1?"s":""}`:"",r.facts?`${r.facts} quick facts`:"",r.documents?`${r.documents} knowledge-base document${r.documents>1?"s":""}`:"",r.keywords?`${r.keywords} keywords`:"",r.competitors?`${r.competitors} competitors`:"",r.rules?`${r.rules} writing rules`:""].filter(Boolean).join(", ")||"everything was already filled in"}.`; });
+  $("#preset-go").onclick=()=>run(false); const ov=$("#preset-over"); if(ov) ov.onclick=()=>run(true); }
 // ---------- content ideas ----------
 let STRAT=null, ST_TAB="ideas";
 const EV_LABEL={google:"Google",keyword:"Keyword",ai:"AI answers",site:"Site",judgement:"Judgement"};
@@ -283,7 +352,7 @@ function ideaNotes(it){ return [it.angle?`Angle: ${it.angle}`:"",it.information_
 function writeIdea(it){ prefillWrite(it.keyword,it.intent); if(it.page_type&&$(`#g-type option[value="${it.page_type}"]`)) $("#g-type").value=it.page_type; $("#g-notes").value=ideaNotes(it); }
 function renderStrategy(){
   const d=STRAT;
-  if(!d){ $("#st-meta").textContent=""; $("#st-out").innerHTML=`<div class="panel">${emptyBox("No ideas yet","Click Find content ideas. The more data you've added (keywords, Google search data, AI answer checks), the better the ideas.")}</div>`; return; }
+  if(!d){ $("#st-meta").textContent=""; $("#st-out").innerHTML=`<div class="panel"><div class="empty"><b>No ideas yet</b>Get 12–25 page ideas grouped into topics, each with the reason it's worth writing. The more data you've added (keywords, Google search data, AI answer checks), the better they are.<br><button class="btn small" id="st-empty-run">Find content ideas</button></div></div>`; $("#st-empty-run").onclick=()=>$("#st-run")?.click(); return; }
   const eu=d.evidence_used||{};
   $("#st-meta").innerHTML=`Last run ${esc(fmtDate(d.at))}${d.focus?` · focus: “${esc(d.focus)}”`:""} · Based on ${eu.keyword_gaps||0} keyword gaps, ${(eu.google_near_page_one||0)+(eu.google_searches_without_a_page||0)} Google searches and ${eu.ai_gaps||0} AI-answer gaps.${!(eu.google_near_page_one||eu.google_searches_without_a_page)?' <button class="linkbtn" data-go="gsc">Add Google data</button> for stronger ideas.':""}`;
   bindGo($("#st-meta"));
@@ -543,6 +612,44 @@ const GATE={approved:"Approved",ready_for_human_review:"Ready for human review",
   needs_work:"Needs work",blocked:"Blocked"};
 const SCORE_LABEL={seo_readiness:"SEO readiness",content_quality:"Content quality",search_satisfaction:"Search satisfaction",task_completion:"Task completion",evidence:"Evidence",ai_citation_readiness:"AI citation readiness"};
 function scoresHtml(sc,min){return `<div class="scores">${Object.entries(sc||{}).map(([k,v])=>{const m=(min||{})[k]||0;return `<div class="sc ${v<m?"low":""}"><strong>${v}</strong><span>${esc(SCORE_LABEL[k]||k)}${m?` · min ${m}`:""}</span><div class="bar"><i style="width:${Math.max(0,Math.min(100,v))}%"></i>${m?`<em style="left:${m}%"></em>`:""}</div></div>`}).join("")}</div>`}
+// how specific each section is, what the editor pass did, and a button to run it again on a saved page
+function specBlock(c,r,item){
+  const md=c.body_markdown||""; if(!md||langOfText(md)!=="en") return "";
+  const sp=SP.analyse(md,{keyword:(item&&item.keyword)||""}); if(!sp.sections.length) return "";
+  const ed=r.editor, name=h=>h==="__intro__"?"Introduction":h, weak=sp.sections.filter(x=>x.score<62&&x.issues.length&&x.heading!=="__intro__").length;
+  return `<div class="block" data-spec><h3>Specific writing: ${sp.score}/100</h3>
+    <p class="status">How much real detail each section gives (numbers, names, settings, examples, steps) instead of sentences that would fit any topic.${ed&&ed.sections.length?` The editor pass ${ed.sections.some(x=>x.kept)?`rewrote ${ed.sections.filter(x=>x.kept).map(x=>`“${esc(name(x.heading))}” (${x.before}→${x.after})`).join(", ")}`:"tried the weakest sections but kept the originals"}${ed.sections.some(x=>!x.kept)?`; kept the original of ${ed.sections.filter(x=>!x.kept).map(x=>`“${esc(name(x.heading))}” (${esc(x.why||"")})`).join(", ")}`:""}.`:""}</p>
+    <div class="tw"><table><tr><th>Section</th><th style="width:140px">Score</th><th>What to fix</th></tr>${sp.sections.map(x=>`<tr><td>${esc(name(x.heading))}</td><td><div class="sc ${x.score<62?"low":""}" style="padding:0;border:0;background:none"><strong>${x.score}</strong><div class="bar"><i style="width:${x.score}%"></i></div></div></td><td>${x.issues.length?esc(x.issues.join("; ")):'<span class="pass">specific</span>'}</td></tr>`).join("")}</table></div>
+    ${item&&weak&&!READONLY?`<div class="row" style="margin-top:10px"><button class="btn small" data-sharpen>Make ${weak} vague section${weak>1?"s":""} specific</button><span class="status" data-sharpen-st></span></div>`:""}</div>`;
+}
+// a written page's notes, split into what needs the person and what the engine already did
+const DONE_NOTE=/^(Read \d|Reused|Planned from|Using your keyword|Deep research|Hybrid mode|Written section|Used your knowledge|Fixed automatically|Applied your word|Editor pass made|Best of two|Sharpened|Added to the plan|Passages copied from sources were rewritten|Resumed|Written in|Searched)/;
+function reportLists(ws){ if(!ws.length) return ""; const done=ws.filter(w=>DONE_NOTE.test(w)), need=ws.filter(w=>!DONE_NOTE.test(w));
+  return `<div class="report-lists">${need.length?`<div class="needs"><h3>Needs your attention (${need.length})</h3><ul>${need.map(w=>`<li>${esc(w)}</li>`).join("")}</ul></div>`:`<div><h3>Needs your attention</h3><p class="status" style="margin:0">Nothing beyond filling the placeholders and your review.</p></div>`}${done.length?`<div><h3>What the engine did (${done.length})</h3><ul>${done.map(w=>`<li>${esc(w)}</li>`).join("")}</ul></div>`:""}</div>`; }
+// ---------- compare: the same page written by another AI, side by side ----------
+const PROV_NAME=k=>({claude:"Claude",openai:"ChatGPT",gemini:"Gemini",local:"Built-in AI",ollama:"Ollama",mock:"Demo mode"})[k]||k;
+function compareChoices(){ const st=LLM.getSettings(), out=["claude","openai","gemini"].filter(k=>(st.keys?.[k]||"").trim()); out.push("local","ollama"); if(st.provider==="mock") out.unshift("mock"); return [...new Set(out)]; }
+function compareBox(item){ const cur=(item.written_with||{}).provider||LLM.getSettings().provider, other=item.compare_of||(item.compares||[]).slice(-1)[0];
+  return `<details class="howchecked" data-cmpbox ${other?"open":""}><summary>Compare with another AI</summary>
+    <p class="status" style="margin:8px 0">Writes the same keyword with the same notes and sources using another AI, then shows both versions side by side with their scores. Both are kept in My pages.</p>
+    <div class="row"><select data-cmpprov aria-label="AI to compare with" style="width:auto">${compareChoices().map(k=>`<option value="${k}" ${k!==cur?"":""}>${esc(PROV_NAME(k))}${k===cur?" (again)":""}</option>`).join("")}</select>
+    <button class="btn small" data-cmprun>Write it with this AI</button>${other?`<button class="btn ghost small" data-cmpopen="${other}">Open the comparison</button>`:""}<span class="status" data-cmpst role="status"></span></div></details>`; }
+function bindCompare(item,el){ const box=el.querySelector("[data-cmpbox]"); if(!box) return;
+  const sel=box.querySelector("[data-cmpprov]"), cur=(item.written_with||{}).provider; if(cur){ const o=[...sel.options].find(x=>x.value!==cur); if(o) sel.value=o.value; }
+  box.querySelector("[data-cmprun]").onclick=e=>{ const st=box.querySelector("[data-cmpst]");
+    busy(e.target,st,"Writing the second version… this takes as long as the first.",async()=>{ const r=await api(`/api/sites/${SITE_ID}/contents/${item.id}/compare`,{method:"POST",body:JSON.stringify({provider:sel.value}),onProgress:m=>{st.dataset.progress="1";st.textContent=m;}});
+      await renderComparison(r.a,r.b); }); };
+  const op=box.querySelector("[data-cmpopen]"); if(op) op.onclick=()=>renderComparison(item.compare_of?+op.dataset.cmpopen:item.id,item.compare_of?item.id:+op.dataset.cmpopen); }
+async function renderComparison(aId,bId){ show("library"); const el=$("#lib-view"); el.innerHTML=`<div class="panel"><p class="status spin">Loading the comparison…</p></div>`;
+  const [A,B]=await Promise.all([api(`/api/contents/${aId}`),api(`/api/contents/${bId}`)]), S=await import("./services.js"), a=S.compareSummary(A), b=S.compareSummary(B);
+  const rows=[["Verdict",x=>esc(GATE[x.status]||x.status)],...Object.keys({...a.scores,...b.scores}).map(k=>[SCORE_LABEL[k]||k,x=>x.scores[k]??"–",true]),["Specific writing",x=>`${x.specific}/100`,true,x=>x.specific],["Words",x=>fmtN(x.words)],["Gaps to fill",x=>x.placeholders,true,x=>-x.placeholders],["Sources cited",x=>x.sources,true,x=>x.sources],["Failed checks",x=>x.fails,true,x=>-x.fails],["AI calls",x=>x.ai_calls]];
+  const who=x=>x.with?`${PROV_NAME(x.with.provider)}${x.with.model&&x.with.model!=="demo"?` · ${esc(x.with.model)}`:""}`:"Earlier version";
+  const better=(row,x,y)=>{ if(!row[2]) return ""; const f=row[3]||(v=>Number(row[1](v))||0), p=f(x), q=f(y); return p>q?' class="pass"':""; };
+  el.innerHTML=`<div class="panel"><button class="linkbtn" data-cmpback>← Back to the page</button><h2 style="margin:8px 0 4px">Two versions of “${esc(A.keyword)}”</h2><p class="status" style="margin:0 0 12px">The better figure in each row is green. Open either version to edit and approve it; the other stays in My pages.</p>
+    <div class="tw"><table><tr><th></th><th>${who(a)}</th><th>${who(b)}</th></tr>${rows.map(r=>`<tr><td>${esc(r[0])}</td><td${better(r,a,b)}>${r[1](a)}</td><td${better(r,b,a)}>${r[1](b)}</td></tr>`).join("")}
+      <tr><td></td><td><button class="btn small" data-cmpo="${a.id}">Open this version</button></td><td><button class="btn small" data-cmpo="${b.id}">Open this version</button></td></tr></table></div>
+    <div class="cmp-cols"><div><h3>${who(a)}</h3><div class="preview">${a.html}</div></div><div><h3>${who(b)}</h3><div class="preview">${b.html}</div></div></div></div>`;
+  el.querySelectorAll("[data-cmpo]").forEach(x=>x.onclick=()=>openItem(+x.dataset.cmpo)); el.querySelector("[data-cmpback]").onclick=()=>openItem(aId); el.scrollIntoView({block:"start"}); }
 function renderItem(item,el,tab){ renderContent(item.payload,item.report,el,item.id,item,tab); }
 function renderContent(c,r,el,id,item=null,openTab=null){
   const val=r.validation||{},ev=r.evaluation||{},g=r.gate||{status:r.status,scores:{}},sat=r.satisfaction_model||{},cl=r.claims;
@@ -560,8 +667,9 @@ function renderContent(c,r,el,id,item=null,openTab=null){
      ${Object.keys(g.below_threshold||{}).length?`<p class="status">Below threshold: ${Object.keys(g.below_threshold).map(k=>SCORE_LABEL[k]||k).join(", ")}</p>`:""}
      <p class="status">Spam risk: <b>${esc(g.spam_risk||"–")}</b> · ${val.placeholders?`<mark>${val.placeholders} placeholders to fill</mark> · `:""}${esc(r.note||"")}</p></div>
    ${scoresHtml(g.scores,min)}
-   ${(r.rounds||[]).length?`<p class="status">Audit and repair rounds: ${r.rounds.map(x=>`round ${x.round}: ${esc(GATE[x.status]||x.status)} (satisfaction ${x.scores.search_satisfaction}, quality ${x.scores.content_quality})${x.repair?`, then ${esc(x.repair)}`:""}${x.note?` (${esc(x.note)})`:""}`).join(" → ")}${r.ai_calls?` · ${r.ai_calls} AI calls`:""}${r.hybrid?` · hybrid: about ${r.hybrid.est_saving}% cheaper than writing it all with the paid model (estimate; the paid model read ${r.hybrid.paid_share}% of all tokens and wrote ${r.hybrid.paid_output_share}% of the text)`:""}${r.language&&!/^english/i.test(r.language)?` · written in ${esc(r.language)}`:""}</p>`:""}
-   ${(r.warnings||[]).length?`<div class="verdict related">${r.warnings.map(esc).join("<br>")}</div>`:""}
+   ${(r.rounds||[]).length?`<details class="howchecked"><summary>How it was checked</summary><p class="status">Audit and repair rounds: ${r.rounds.map(x=>`round ${x.round}: ${esc(GATE[x.status]||x.status)} (satisfaction ${x.scores.search_satisfaction}, quality ${x.scores.content_quality})${x.repair?`, then ${esc(x.repair)}`:""}${x.note?` (${esc(x.note)})`:""}`).join(" → ")}${r.ai_calls?` · ${r.ai_calls} AI calls`:""}${r.hybrid?` · hybrid: about ${r.hybrid.est_saving}% cheaper than writing it all with the paid model (estimate; the paid model read ${r.hybrid.paid_share}% of all tokens and wrote ${r.hybrid.paid_output_share}% of the text)`:""}${r.language&&!/^english/i.test(r.language)?` · written in ${esc(r.language)}`:""}</p></details>`:""}
+   ${reportLists(r.warnings||[])}
+   ${item&&!READONLY?compareBox(item):""}
    <div class="tabs2" role="group">${tabs.map((t,i)=>`<button aria-pressed="${i===0}" data-t="${i}">${t}</button>`).join("")}</div>
    <div data-p="${T("Preview")}"><div class="preview">${hl(c.html||"")}</div></div>
    ${item?`<div data-p="${T("Edit")}" class="hidden">${editPanel(item)}</div>`:""}
@@ -589,13 +697,17 @@ function renderContent(c,r,el,id,item=null,openTab=null){
      <div class="block"><h3>Author box note</h3><p>${esc(c.ai_disclosure)}</p></div>
    </div>
    <div data-p="${T("Checks")}" class="hidden"><div class="tw"><table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>${(val.checks||[]).map(k=>`<tr><td>${esc(k.label)}</td><td class="${k.status}"><b>${k.status}</b></td><td>${esc(k.detail)}</td></tr>`).join("")}</table></div>
+     ${specBlock(c,r,item)}
      <div class="block"><h3>Helpful-content scorecard</h3><div class="tw"><table><tr><th>#</th><th>Question</th><th>Score</th><th>Why</th></tr>${(((ev.content_quality||{}).scorecard)||(r.quality_review||{}).scores||[]).map((x,i)=>`<tr><td>${i+1}</td><td>${esc((RULES&&RULES.scorecard[i])||"")}</td><td>${x.score}/2</td><td>${esc(x.reason)}</td></tr>`).join("")}</table></div></div></div>
    <div data-p="${T("Markdown")}" class="hidden"><pre>${esc(c.body_markdown)}</pre></div>
    <div data-p="${T("Schema")}" class="hidden"><pre>${esc(JSON.stringify(c.schema_jsonld,null,2))}</pre></div>
    <div class="row" style="margin-top:14px"><span class="status">Export:</span>${id?`<button class="btn ghost small" data-export="${id}">Markdown file</button><button class="btn ghost small" data-export-html="${id}">HTML file</button>`:""}<button class="btn ghost small" data-copy>Copy HTML (for a CMS)</button><button class="btn ghost small" data-copy-rich>Copy for Google Docs / Word</button><button class="btn ghost small" data-doc title="Opens in Word; upload it to Google Drive to open it as a Google Doc">Word file</button><span class="status" data-copy-status></span></div>
-   ${item&&item.refresh?`<div data-refresh-panel></div>`:""}${item?`<div data-review-panel></div>`:""}${item?approvePanel(item):""}${item?`<div data-sources-line></div><div data-brief-line></div><div data-ga4-line></div><div data-lang-panel></div><div data-repurpose-panel></div><div data-wiki-panel></div>`:""}
+   ${item&&item.refresh?`<div data-refresh-panel></div>`:""}${item?`<div data-review-panel></div>`:""}${item?approvePanel(item):""}${item?`<div data-rate-line></div><div data-sources-line></div><div data-brief-line></div><div data-ga4-line></div><div data-lang-panel></div><div data-repurpose-panel></div><div data-wiki-panel></div>`:""}
   </div>`;
   el.querySelectorAll(".tabs2 button").forEach(b=>b.onclick=()=>{el.querySelectorAll(".tabs2 button").forEach(x=>x.setAttribute("aria-pressed",String(x===b)));el.querySelectorAll("[data-p]").forEach(p=>p.classList.toggle("hidden",p.dataset.p!==b.dataset.t));});
+  const shb=el.querySelector("[data-sharpen]"); if(shb&&item) shb.onclick=()=>{ const st=el.querySelector("[data-sharpen-st]"); if(!needAI(st)) return;
+    busy(shb,st,"The editor is rewriting the vaguest sections…",async()=>{ const r2=await api(`/api/sites/${SITE_ID}/contents/${item.id}/sharpen`,{method:"POST",body:"{}",onProgress:m=>{st.dataset.progress="1";st.textContent=m;}});
+      if(!r2.changes){ delete st.dataset.progress; st.textContent=r2.message||"Nothing changed."; st.dataset.keep="1"; return; } await openItem(item.id); toast(`${r2.changes} change${r2.changes===1?"":"s"} to review: accept or reject each one.`); }); };
   const ex=el.querySelector("[data-export]"); if(ex) ex.onclick=()=>api(`/api/contents/${ex.dataset.export}/export.md`);
   const cs=el.querySelector("[data-copy-status]"), done=m=>{cs.textContent=m;setTimeout(()=>cs.textContent="",3000);};
   el.querySelector("[data-copy]").onclick=async()=>{try{await navigator.clipboard.writeText((c.html||"")+`\n<script type="application/ld+json">${JSON.stringify(c.schema_jsonld)}<\/script>`);done("Copied HTML with schema.");}catch{done("Your browser blocked copying.");}};
@@ -609,9 +721,10 @@ function renderContent(c,r,el,id,item=null,openTab=null){
     const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob(["\ufeff",doc],{type:"application/msword"})); a.download=`${(c.slug||"page").replace(/[^a-z0-9-]+/gi,"-")}.doc`; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); },1000);
     done("Downloaded. Open it in Word, or upload it to Google Drive and open it with Google Docs."); };
   const exh=el.querySelector("[data-export-html]"); if(exh) exh.onclick=()=>api(`/api/contents/${exh.dataset.exportHtml}/export.html`);
-  if(item){ bindEdit(item,el); bindApprove(item,el); renderLangPanel(item,el).catch(()=>{}); renderRepurpose(item,el); renderWikiCheck(item,el); if(item.refresh) renderRefresh(item,el); renderCollab(item,el).catch(e=>console.warn(e));
+  if(item) maybeTour("review",REVIEW_TOUR);
+  if(item){ bindCompare(item,el); bindEdit(item,el); bindApprove(item,el); renderLangPanel(item,el).catch(()=>{}); renderRepurpose(item,el); renderWikiCheck(item,el); if(item.refresh) renderRefresh(item,el); renderCollab(item,el).catch(e=>console.warn(e)); renderRate(item,el);
     { const box=el.querySelector("[data-sources-line]"), R=item.research; if(box&&R&&(R.sources||[]).length){ const used=new Set(R.used||[]);
-      box.innerHTML=`<details style="margin:8px 0" ${used.size?"":"open"}><summary class="status"><b>Sources read before writing</b> (${R.sources.length}, ${used.size} cited in the page)</summary><ol style="margin:6px 0 0 18px;padding:0">${R.sources.map(x=>`<li style="margin:2px 0"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a> <span class="status">· ${esc(x.via)} · ${fmtN(x.words)} words</span> ${used.has(x.n)?`<span class="pill pass">cited</span>`:""}</li>`).join("")}</ol>${(R.notes||[]).length?`<p class="status" style="margin:4px 0">${R.notes.map(esc).join(" ")}</p>`:""}${(R.log||[]).length?`<details style="margin-top:6px"><summary class="status">Research log (${R.log.length} steps)</summary><ol class="status" style="margin:4px 0 0 18px;padding:0">${R.log.map(l=>`<li>${esc(l)}</li>`).join("")}</ol></details>`:""}</details>`; } }
+      box.innerHTML=`<details style="margin:8px 0" ${used.size?"":"open"}><summary class="status"><b>Sources read before writing</b> (${R.sources.length}, ${used.size} cited in the page)</summary><ol style="margin:6px 0 0 18px;padding:0">${R.sources.map(x=>`<li style="margin:2px 0"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a> <span class="status">· ${esc(x.via)}${x.date?` · ${esc(x.date)}`:""} · ${fmtN(x.words)} words</span> ${used.has(x.n)?`<span class="pill pass">cited</span>`:""}</li>`).join("")}</ol>${(R.notes||[]).length?`<p class="status" style="margin:4px 0">${R.notes.map(esc).join(" ")}</p>`:""}${(R.log||[]).length?`<details style="margin-top:6px"><summary class="status">Research log (${R.log.length} steps)</summary><ol class="status" style="margin:4px 0 0 18px;padding:0">${R.log.map(l=>`<li>${esc(l)}</li>`).join("")}</ol></details>`:""}</details>`; } }
     api(`/api/sites/${SITE_ID}/contents/${item.id}/brief-coverage`).then(c=>{ const box=el.querySelector("[data-brief-line]"); if(!c||!box) return; const sc=c.sections.filter(x=>x.covered).length, qc=c.questions.filter(x=>x.covered).length, miss=[...c.sections.filter(x=>!x.covered).map(x=>x.h2),...c.questions.filter(x=>!x.covered).map(x=>x.q)];
       box.innerHTML=`<div class="verdict ${miss.length?"related":"create"}" style="margin:8px 0">Brief coverage: <b>${sc} of ${c.sections.length}</b> outline sections and <b>${qc} of ${c.questions.length}</b> questions.${miss.length?` Missing: ${miss.slice(0,6).map(m=>`“${esc(m)}”`).join(", ")}${miss.length>6?"…":""}`:" Everything in the brief is covered."}</div>`; }).catch(()=>{});
     GA4.report(SITE_ID).then(d=>{ const st=GA4.pageStats(d,item.url||item.published?.link), box=el.querySelector("[data-ga4-line]"); if(!st||!box) return; const c=GA4.change(st.conversions,st.prev_conversions);
@@ -632,6 +745,7 @@ function editPanel(item){
      <div class="field"><label>Meta description</label><input data-e="meta_description" value="${esc(x.meta_description||"")}"><div class="cnt" data-cnt="meta_description"></div></div>
      <div class="field"><label>URL slug</label><input data-e="slug" value="${esc(x.slug||"")}"></div>
    </div>
+   ${READONLY?"":`<div class="row" style="gap:8px;margin:2px 0 8px"><button class="btn ghost small" data-topts>3 title ideas, with Google preview</button><span class="status" data-toptst role="status"></span></div><div data-toptsout></div>`}
    <div class="edit-grid">
      <div>${READONLY?"":`<div class="row" role="toolbar" aria-label="AI editing" style="gap:6px;margin-bottom:6px;flex-wrap:wrap"><b style="font-size:13px">AI</b>
          <select data-aiact aria-label="What to do with the selected text" style="width:auto"><option value="rewrite">Rewrite</option><option value="shorten">Shorten</option><option value="expand">Expand</option><option value="simplify">Simplify</option><option value="grammar">Fix grammar</option><option value="friendlier">Friendlier tone</option><option value="professional">More professional</option><option value="example">Add an example</option><option value="bullets">Make a bulleted list</option></select>
@@ -655,6 +769,14 @@ function editPanel(item){
 }
 function bindEdit(item,el){
   const md=el.querySelector('[data-e="markdown"]'); if(!md) return;
+  // three title + description options, each previewed the way Google shows it (cut off where Google would)
+  { const b=el.querySelector("[data-topts]"), out=el.querySelector("[data-toptsout]"), st=el.querySelector("[data-toptst]");
+    if(b) b.onclick=()=>{ if(!needAI(st)) return; busy(b,st,"Writing options…",async()=>{ const r=await api(`/api/sites/${SITE_ID}/contents/${item.id}/title-options`,{method:"POST",body:"{}"});
+      const ti=el.querySelector('[data-e="title_tag"]'), de=el.querySelector('[data-e="meta_description"]'), sl=el.querySelector('[data-e="slug"]');
+      const cur={title:ti.value,description:de.value,angle:"current"};
+      out.innerHTML=`<p class="status" style="margin:0 0 6px">How each would look in Google. Titles are cut off past about 580 pixels, descriptions past about 155 characters.</p>`+[cur,...r.options].map((o,k)=>serpCard(o,sl.value,k)).join("");
+      st.textContent="";
+      out.querySelectorAll("[data-tuse]").forEach(u=>u.onclick=()=>{ const o=r.options[+u.dataset.tuse-1]; ti.value=o.title; de.value=o.description; [ti,de].forEach(x=>x.dispatchEvent(new Event("input",{bubbles:true}))); st.textContent="Filled in. Save changes to keep it."; }); }); }; }
   // AI on the selected text (replaces the selection; Undo restores it; Save keeps a version as usual)
   { const run=el.querySelector("[data-airun]"), undo=el.querySelector("[data-aiundo]"), st=el.querySelector("[data-aist]"); let prev=null;
     if(run) run.onclick=()=>{ const a=md.selectionStart, z=md.selectionEnd, text=md.value.slice(a,z); if(!text.trim()){ st.textContent="Select some text in the editor first."; md.focus(); return; } if(!needAI(st)) return;
@@ -703,6 +825,7 @@ function approvePanel(item){
     <div class="row" style="margin-top:10px">${ok?`<button class="btn small" data-wp-send>${sendLabel(pub)}</button>`:`<button class="btn ghost small" data-go="site">Connect WordPress or Framer to publish from here</button>`}
       ${pub&&["webflow","hubspot"].includes(pub.platform)?`<span class="status">In ${esc(CMS.NAMES[pub.platform])} (${esc(pub.collection||"")}${pub.collection?", ":""}${esc(pub.status)}) since ${esc(fmtDate(pub.at))}${pub.link||pub.page_url?` · <a href="${esc(pub.link||pub.page_url)}" target="_blank" rel="noopener">${pub.status==="live"?"View the live page":"Where it will be"}</a>`:""}</span>`:pub&&pub.platform==="framer"?`<span class="status">In Framer CMS (${esc(pub.collection||"collection")}, ${esc(pub.status)}) since ${esc(fmtDate(pub.at))} · <a href="${esc(pub.edit_link)}" target="_blank" rel="noopener">Open the Framer project</a>${pub.link?` · <a href="${esc(pub.link)}" target="_blank" rel="noopener">${pub.status==="live"?"View the live site":"View the preview"}</a>`:""}</span>`:pub?`<span class="status">In WordPress (${esc(pub.status)}) since ${esc(fmtDate(pub.at))} · <a href="${esc(pub.edit_link)}" target="_blank" rel="noopener">Open in the WordPress editor</a> · <a href="${esc(pub.link)}" target="_blank" rel="noopener">Preview</a></span>`:""}
       <span class="status" data-wp-status role="status"></span></div>
+    ${ok&&!READONLY&&!(pub&&["publish","live"].includes(pub.status))?`<div class="row" style="margin-top:8px"><label for="pubon-${item.id}" class="status" style="margin:0">Or send it automatically on</label><input type="date" id="pubon-${item.id}" data-pubon value="${esc(item.publish_on||"")}" min="${new Date().toISOString().slice(0,10)}" style="width:auto"><span class="status" data-pubon-st>${item.publish_on?`Scheduled. It's sent on that day the next time this app is open in this browser.`:""}${item.publish_error?` <span class="fail">Last try failed: ${esc(item.publish_error)}</span>`:""}</span></div>`:""}
     ${(item.url||pub?.link)&&!READONLY?`<div class="row" style="margin-top:8px"><button class="btn ghost small" data-inow>Notify search engines (IndexNow)</button><span class="status" data-inow-st role="status"></span></div>`:""}</div>`; }
   const ph=(item.report.validation||{}).placeholders||0;
   return `<div class="approve-box"><h3 style="font-size:15px;margin-bottom:6px">Approve for publishing</h3>
@@ -719,6 +842,8 @@ function bindApprove(item,el){
   if(inb) inb.onclick=()=>busy(inb,el.querySelector("[data-inow-st]"),"Notifying search engines…",async()=>{ const v=await INOW.get(SITE_ID);
     if(!v.verified?.ok) throw new Error("Set up and verify IndexNow first (Websites → Instant indexing).");
     const r=await INOW.submit(SITE_ID,window._siteUrl||"",[item.url||item.published.link]); const st=el.querySelector("[data-inow-st]"); if(st){ st.className=r.accepted?"status pass":"status err"; st.textContent=r.message; } });
+  const po=el.querySelector("[data-pubon]"); if(po) po.onchange=async()=>{ const st=el.querySelector("[data-pubon-st]"); try{ await api(`/api/sites/${SITE_ID}/contents/${item.id}/publish-on`,{method:"POST",body:JSON.stringify({date:po.value})}); item.publish_on=po.value;
+    st.textContent=po.value?`Scheduled for ${po.value}. It's sent on that day the next time this app is open in this browser.`:"Not scheduled."; }catch(e){ st.textContent=e.message; } };
   const wp=el.querySelector("[data-wp-send]");
   if(wp) wp.onclick=()=>busy(wp,el.querySelector("[data-wp-status]"),`${item.published?"Updating":"Sending"} in ${CMS.platformName(SITE_ID)}…`,async()=>{
     { const c=CMS.settings(SITE_ID), live=c.platform==="framer"?c.mode==="live":c.platform==="webflow"?c.wf_mode==="live":c.platform==="hubspot"?c.hs_mode==="live":false;
@@ -789,7 +914,7 @@ function renderReviewResult(){
       ${Object.keys(g.below_threshold||{}).length?`<p class="status">Below threshold: ${Object.keys(g.below_threshold).map(k=>SCORE_LABEL[k]||k).join(", ")}</p>`:""}<p class="status">Spam risk: <b>${esc(g.spam_risk)}</b> · Helpful-content score ${r.audit&&r.audit.total!=null?r.audit.total:(au.scores||[]).reduce((t,x)=>t+(+x.score||0),0)}/20 · Search intent: ${esc(INTENT_LABEL[r.intent]||r.intent)}</p></div>
     ${scoresHtml(g.scores,min)}
     <div class="tabs2" role="group" id="a-tabs">${tabs.map(([k,l],i)=>`<button data-at="${k}" aria-pressed="${i===0}">${l}${k==="hl"&&r.highlights.length?` (${r.highlights.length})`:k==="fix"?` (${(au.top_fixes||[]).length+issues.length})`:""}</button>`).join("")}</div>
-    <div data-ap="hl"><div class="hl-legend"><span><mark class="hl-unsourced">unsourced statistic</mark> ${hlCount("unsourced")}</span><span><mark class="hl-filler">filler</mark> ${hlCount("filler")}</span><span><mark class="hl-repetition">keyword repetition</mark> ${hlCount("repetition")}</span><span><mark class="hl-long">long paragraph</mark> ${hlCount("long")}</span><span class="status">Hover a highlight to see why.</span></div>
+    <div data-ap="hl"><div class="hl-legend"><span><mark class="hl-unsourced">unsourced statistic</mark> ${hlCount("unsourced")}</span><span><mark class="hl-filler">filler</mark> ${hlCount("filler")}</span><span><mark class="hl-repetition">keyword repetition</mark> ${hlCount("repetition")}</span><span><mark class="hl-long">long paragraph</mark> ${hlCount("long")}</span><span><mark class="hl-vague">vague</mark> ${hlCount("vague")}</span><span class="status">Hover a highlight to see why.</span></div>
       <div class="edit-grid"><div class="preview">${highlightHtml(sanitize(window.marked?window.marked.parse(r.draft):esc(r.draft)),r.highlights)}</div>
       <div>${r.highlights.length?`<ul class="c hl-list">${r.highlights.map(h=>`<li><mark class="hl-${h.type}">${esc(h.text.slice(0,90))}${h.text.length>90?"…":""}</mark><br><span class="status">${esc(h.message)}</span></li>`).join("")}</ul>`:`<p class="pass">No filler, unsourced statistics, keyword stuffing or long paragraphs found.</p>`}</div></div></div>
     <div data-ap="fix" class="hidden">
@@ -863,7 +988,7 @@ function renderActions(){
   if(AC_VIEW==="page"){ const m=new Map(); for(const a of rows){ const k=(a.urls||[]).length===1?a.urls[0]:(a.urls||[]).length?"Several pages":"Site-wide"; if(!m.has(k))m.set(k,[]); m.get(k).push(a);} groups=[...m].sort((x,y)=>(["Site-wide","Several pages"].includes(x[0])?1:0)-(["Site-wide","Several pages"].includes(y[0])?1:0)||y[1].length-x[1].length).map(([k,v])=>[k.startsWith("http")?shortUrl(k):k,v]); }
   else if(AC_VIEW==="source"){ const m=new Map(); for(const a of rows){ if(!m.has(a.source))m.set(a.source,[]); m.get(a.source).push(a);} groups=[...m]; }
   else groups=["P0","P1","P2","P3"].map(p=>[p,rows.filter(a=>a.priority===p)]).filter(g=>g[1].length);
-  $("#ac-out").innerHTML=!ACTIONS.length?emptyBox("No to-dos yet","Read your website, check keywords or upload Google data, and this list fills itself."):!rows.length?emptyBox("Nothing matches","Try another filter."):
+  $("#ac-out").innerHTML=!ACTIONS.length?emptyBox("No to-dos yet","Read your website, check keywords or upload Google data, and this list fills itself.","site","Read your website"):!rows.length?emptyBox("Nothing matches","Try another filter."):
     groups.map(([g,items])=>`<div class="act-group">${AC_VIEW==="priority"?`${PRI(g)} ${esc(PRI_NAME[g])}`:esc(g)} <span class="status">${items.length}</span></div>${items.map(actItem).join("")}`).join("");
   const out=$("#ac-out");
   out.querySelectorAll("[data-rid]").forEach(sel=>sel.onchange=()=>patchAction(+sel.dataset.rid,{status:sel.value}));
@@ -938,9 +1063,10 @@ function renderAudit(){
   const progressCard=pr?`<div class="panel mini-card"><div class="lbl">Since last read (${esc(pr.since||"")})</div>
       <div class="val"><span class="pass">${pr.fixed} fixed</span> · <span class="${pr.new?"fail":""}">${pr.new} new</span></div>
       <p class="status" style="margin:6px 0 0">Health ${pr.health_before} → <b>${d.health_score}</b></p>${hist.length>1?columns(hist.slice(-8).map((h,k,arr)=>({label:new Set(arr.map(x=>(x.crawled_at||"").slice(0,10))).size===1?(h.crawled_at||"").slice(11,16):(h.crawled_at||"").slice(5,10),value:h.health})),{fmt:v=>v,color:"var(--c2)"}):""}</div>`
-    :`<div class="panel mini-card"><div class="lbl">Progress tracking</div><p class="status" style="margin:6px 0 0">Fix some issues, then click <b>Read website again</b>. You'll see what got fixed and what's new.</p></div>`;
+    :d.issues.length?`<div class="panel mini-card"><div class="lbl">Fix first</div><p style="margin:6px 0 4px;font-weight:600">${esc(d.issues[0].label)}</p><p class="status" style="margin:0 0 10px">${d.issues[0].count} page${d.issues[0].count>1?"s":""}${d.issues[0].clicks?` · ${fmtN(d.issues[0].clicks)} Google clicks affected`:""}. After fixing, click <b>Read website again</b> to see what changed.</p><button class="btn small" id="ta-fixfirst">Show how to fix it</button></div>`
+    :`<div class="panel mini-card"><div class="lbl">Nothing to fix</div><p class="status" style="margin:6px 0 0">Every checked page passed. Read more pages to check the rest of the site.</p></div>`;
   $("#ta-out").innerHTML=`<div class="grid3">
-     <div class="panel kpi">${ring(d.health_score,{label:"site health"})}<div><div style="font-weight:600">Site health ${d.health_score}/100</div><div class="lbl">Share of ${d.pages_checked} pages with no serious problems</div></div></div>
+     <div class="panel kpi">${ring(d.health_score,{label:"site health"})}<div><div style="font-weight:600">Site health ${d.health_score}/100</div><div class="lbl">${d.health_score===100&&d.issues.length?`None of the ${d.pages_checked} pages has a serious problem; ${d.issues.length} smaller problem${d.issues.length>1?"s":""} to fix below`:`Share of ${d.pages_checked} pages with no serious problems`}</div></div></div>
      <div class="panel">${hbars(["error","high","medium","low"].map(k=>({label:SEV_LABEL[k]+" issues",value:d.counts[k]||0,color:SEV_COL[k]})))}</div>
      ${progressCard}
    </div>
@@ -977,6 +1103,8 @@ function renderAudit(){
   if(TA_PAGE) openPage(TA_PAGE,true);
 }
 const CHECK_LABELS={};
+// Site health "Fix first": open the top problem and bring it into view
+document.addEventListener("click",e=>{ if(e.target.closest&&e.target.closest("#ta-fixfirst")){ const d=document.querySelector("#ta-out details.iss"); if(d){ d.open=true; d.scrollIntoView({behavior:"smooth",block:"start"}); d.querySelector("summary")?.focus(); } } });
 function issueBlock(i){
   CHECK_LABELS[i.check]=i.label;
   return `<details class="iss" data-check="${esc(i.check)}"><summary>${sevPill(i.severity)}<b>${esc(i.label)}</b><span class="status">${i.count} page${i.count>1?"s":""}${i.clicks?` · ${fmtN(i.clicks)} Google clicks affected`:""}</span></summary>
@@ -1072,7 +1200,7 @@ async function loadGsc(){ await loadAnn();
   const d=await api(`/api/sites/${SITE_ID}/gsc`); GSC=d;
   $("#gsc-imports").innerHTML=d.imports.length?`<p class="status">Uploaded: ${d.imports.map(i=>`<span class="pill">${esc(i.label)}</span> <button class="btn ghost small" data-gdel="${i.id}" aria-label="Delete ${esc(i.label)}">Remove</button>`).join(" ")}</p>`:"";
   $("#gsc-imports").querySelectorAll("[data-gdel]").forEach(x=>x.onclick=async()=>{await api(`/api/sites/${SITE_ID}/gsc/${x.dataset.gdel}`,{method:"DELETE"});loadGsc();});
-  if(!d.analysis){$("#gsc-out").innerHTML=`<div class="panel" data-gpart="overview">${emptyBox("No Search Console data yet","Connect Search Console or upload an export under Import & connect.")}<p style="margin:0"><button class="btn" data-gsgo2>Import &amp; connect</button></p></div><div class="panel" data-gpart="searches">${emptyBox("No Search Console data yet","Connect Search Console or upload an export under Import & connect.")}</div>`;
+  if(!d.analysis){$("#gsc-out").innerHTML=`<div class="panel" data-gpart="overview">${emptyBox("No Search Console data yet","Connect Search Console or upload an export.","gsc","Import & connect")}<p style="margin:0"><button class="btn" data-gsgo2>Import &amp; connect</button></p></div><div class="panel" data-gpart="searches">${emptyBox("No Search Console data yet","Connect Search Console or upload an export.","gsc","Import & connect")}</div>`;
     $("#gsc-how").open=true; $("#gsc-out").querySelector("[data-gsgo2]").onclick=()=>gsTab("import"); gsSources(); gsTab(GS_TAB&&GS_TAB!=="overview"&&GS_TAB!=="searches"?GS_TAB:"import"); return}
   $("#gsc-how").open=false;
   const a=d.analysis, t=a.totals||a.totals, c=a.change, imps=d.imports;
@@ -1089,7 +1217,7 @@ async function loadGsc(){ await loadAnn();
      <div data-notes-box></div>
      <div class="upd-legend"><span><i style="background:var(--c2);opacity:.5"></i>Core update</span><span><i style="background:var(--c4);opacity:.5"></i>Spam update</span><span><i style="background:var(--c5);opacity:.5"></i>Other ranking update</span><span>Dates ${esc(updatesSource())}.</span></div>
      ${impactRows?`<h3 style="font-size:15px;margin:16px 0 6px">Did a Google update affect you?</h3><p class="status" style="margin-top:0">Average daily clicks in the 14 days before each update vs the 14 days after it finished. A drop at the same time doesn't prove the update caused it: check which pages fell, and look for seasonal or technical causes too.</p><div class="tw"><table><tr><th>Update</th><th>Dates</th><th>Clicks per day</th><th>Change</th></tr>${impactRows}</table></div>`:`<p class="status">No confirmed Google update falls inside these dates.</p>`}</div>`
-     :`<div class="panel">${emptyBox("No daily data in this upload","Upload the full zip from Search Console (it includes daily figures) to see the trend and the impact of Google updates.")}</div>`}
+     :`<div class="panel">${emptyBox("No daily data in this upload","Upload the full zip from Search Console (it includes daily figures) to see the trend and the impact of Google updates.","gsc","Upload the full zip")}</div>`}
    <div class="grid2">
      ${card("Devices","Clicks by device",a.devices&&a.devices.length?donut(a.devices.map((x,i)=>({label:x.label,value:x.clicks,color:PAL[i%PAL.length]})),{sub:"clicks"})+`<p class="status">${a.devices.map(x=>`${esc(x.label)}: ${x.ctr}% click rate, position ${x.position}`).join(" · ")}</p>`:"<p class='status'>Not in this upload.</p>")}
      ${card("Countries","Clicks by country (top 8)",a.countries&&a.countries.length?hbars(a.countries.slice(0,8).map(x=>({label:x.label,value:x.clicks,color:"var(--c2)"}))):"<p class='status'>Not in this upload.</p>")}
@@ -1110,7 +1238,7 @@ async function loadGsc(){ await loadAnn();
        ${a.striking_distance.length?`<div class="tw"><table><tr><th>Search</th><th>Shown</th><th>Position</th><th>Clicks</th><th><span class="sr-only">Actions</span></th></tr>${a.striking_distance.slice(0,25).map(r=>`<tr><td>${esc(r.query)}</td><td>${fmtN(r.impressions)}</td><td>${r.position}</td><td>${fmtN(r.clicks)}</td><td><button class="btn ghost small" data-gcheck="${esc(r.query)}">Check keyword</button></td></tr>`).join("")}</table></div><div style="margin-top:10px"><button class="btn ghost small" id="gsc-tokw">Add all to my keywords</button></div>`:emptyBox("Nothing here","")}</div>
      <div data-gp="losing"><p class="status">Pages that lost 20% or more of their clicks, and searches that lost 10 or more, compared with the earlier period. Check whether the page still fully answers the search, and whether something technical changed.</p>
        ${a.compared||imps[1]?`${a.declining_pages.length?`<div class="tw"><table><tr><th>Page</th><th>Clicks before → now</th><th>Change</th><th>Position</th><th><span class="sr-only">Actions</span></th></tr>${a.declining_pages.map(r=>`<tr><td title="${esc(r.page)}">${esc(shortUrl(r.page))}</td><td>${fmtN(r.clicks_before)} → ${fmtN(r.clicks_now)}</td><td class="fail">${r.change_pct}%</td><td>${r.position_before} → ${r.position_now}</td><td><button class="btn ghost small" data-ghealth="${esc(r.page)}">Open in Site health</button></td></tr>`).join("")}</table></div>`:`<p class="status">No single page lost 20% or more of its clicks.${c&&c.clicks<=-10?` Your total clicks fell ${Math.abs(c.clicks)}%, so the drop is spread across many pages. Look at the daily chart and the Google update table above, and at searches losing clicks below.`:""}</p>`}
-         ${(a.falling||[]).length?`<h3 style="font-size:15px;margin:14px 0 6px">Searches losing clicks</h3><div class="tw"><table><tr><th>Search</th><th>Clicks before → now</th><th><span class="sr-only">Actions</span></th></tr>${a.falling.map(x=>`<tr><td>${esc(x.query)}</td><td>${fmtN(x.before)} → ${fmtN(x.now)}</td><td><button class="btn ghost small" data-gcheck="${esc(x.query)}">Check keyword</button></td></tr>`).join("")}</table></div>`:""}`:emptyBox("Upload an earlier period","Then you'll see which pages and searches are losing clicks.")}</div>
+         ${(a.falling||[]).length?`<h3 style="font-size:15px;margin:14px 0 6px">Searches losing clicks</h3><div class="tw"><table><tr><th>Search</th><th>Clicks before → now</th><th><span class="sr-only">Actions</span></th></tr>${a.falling.map(x=>`<tr><td>${esc(x.query)}</td><td>${fmtN(x.before)} → ${fmtN(x.now)}</td><td><button class="btn ghost small" data-gcheck="${esc(x.query)}">Check keyword</button></td></tr>`).join("")}</table></div>`:""}`:emptyBox("Upload an earlier period","Then you'll see which pages and searches are losing clicks.","gsc","Upload")}</div>
      <div data-gp="compete"><p class="status">Several of your pages show up for the same search, so Google splits attention between them. Pick one main page.</p>
        ${a.has_query_page?(a.cannibalisation.length?gscTable(a.cannibalisation.slice(0,20),[["Search","query"],["Shown",r=>fmtN(r.impressions)],["Pages",r=>r.pages.map(p=>shortUrl(p.page)).join(" | ")]]):"<p class='status'>None found.</p>"):emptyBox("Needs a search + page export","The standard zip lists searches and pages separately. Export searches by page from the Search Console API, Looker Studio or BigQuery to see this.")}</div>
      <div data-gp="noclick"><p class="status">Pages that appear in Google but nobody clicks. Check the title and description, and whether the page matches the searches it shows for.</p>
@@ -1170,6 +1298,10 @@ async function loadVis(){
      ${card("Sources AI relies on","Sites the assistants cited. Being listed, reviewed or mentioned on these helps you appear in answers.",sm.sources.length?hbars(sm.sources.map(x=>({label:x.domain,value:x.answers,color:"var(--c3)"})),{fmt:v=>v+" answers"}):"<p class='status'>No sources recorded yet.</p>")}
      ${card("By assistant","Share of current answers that mention you",engs.length?hbars(engs.map(k=>({label:ENGINE_LABEL[k]||k,value:sm.engines[k].mention_rate,color:"var(--c2)"})),{max:100,fmt:v=>v+"%"}):"<p class='status'>No checks yet.</p>")}
    </div>
+   ${sm.weekly&&sm.weekly.weeks.length?`<div class="grid2">
+     ${card("Each assistant, week by week","Share of answers that mention you, per week (weeks start on Monday)",sm.weekly.weeks.length>1?multiLine(sm.weekly.weeks,Object.entries(sm.weekly.engines).map(([k,v])=>({name:ENGINE_LABEL[k]||k,values:v}))):`<p class="status">The weekly trend appears after checks in two different weeks. Run your questions again next week.</p>`)}
+     ${card("You vs competitors, week by week","Share of answers that name each brand, per week",sm.weekly.weeks.length>1?multiLine(sm.weekly.weeks,sm.weekly.brands.map(b=>({name:(b.ours?"★ ":"")+b.name,values:b.values,bold:b.ours}))):`<p class="status">Shows you and your ${sm.weekly.brands.length-1||"main"} competitor${sm.weekly.brands.length===2?"":"s"} once there are two weeks of checks.</p>`)}
+   </div>`:""}
    <div class="panel"><h2>Questions</h2><p class="lead">Latest result from each assistant. ✓ #2 means you were the second brand named; “linked” means it cited your site. Click a question to read the answers and see how you're described.</p>
      <div class="tw"><table><tr><th>Question</th>${engs.map(e=>`<th>${esc(ENGINE_LABEL[e]||e)}</th>`).join("")}<th>History</th><th><span class="sr-only">Actions</span></th></tr>
      ${qrows.map((q,k)=>`<tr><td style="min-width:260px"><button class="linkbtn" style="font-size:14px;text-align:left" data-qopen="${k}">${esc(q.question)}</button>${q.last?`<br><span class="status">Checked ${esc(q.last)}</span>`:`<br><span class="status">Not run yet</span>`}</td>
@@ -1255,7 +1387,9 @@ function renderKw(arg){
   let rows=KW.filter(k=>(!q||k.keyword.includes(q))&&(!fc||(k.coverage||{}).status===fc)&&(!fi||k.intent===fi)&&(!fa||k.action===fa));
   rows.sort(so==="volume"?(a,b)=>((b.volume||b.gsc_impressions||0)-(a.volume||a.gsc_impressions||0)):so==="keyword"?(a,b)=>a.keyword.localeCompare(b.keyword):so==="recent"?(a,b)=>(b.updated_at||0)-(a.updated_at||0):(a,b)=>b.opportunity-a.opportunity);
   const acts=["review",...Object.keys((RULES||{}).url_actions||{})];
-  if(!KW.length){$("#kw-out").innerHTML=emptyBox("No keywords yet","Add keywords above, import a file, or use Find ideas.");$("#kw-bulk").classList.add("hidden");return;}
+  const noKw=!KW.length; ["#kw-tools","#kw-volrow"].forEach(x=>$(x)?.classList.toggle("hidden",noKw));   // filters and search numbers only make sense once there are keywords
+  if(noKw){$("#kw-out").innerHTML=`<div class="empty"><b>No keywords yet</b>Type a few above and click Add, import a file from Ahrefs, Semrush or Keyword Planner, or let the engine suggest some.<br><button class="btn ghost small" id="kw-empty-ideas">Find keyword ideas</button></div>`;$("#kw-bulk").classList.add("hidden");
+    $("#kw-empty-ideas").onclick=()=>{ const t=document.querySelector("[data-kt=ideas]"); t?t.click():$("#kw-in")?.focus(); }; return;}
   const shown=rows.slice(0,KW_LIMIT);
   $("#kw-out").innerHTML=`<p class="status">${rows.length} of ${KW.length} keywords${rows.length>shown.length?` (showing the first ${shown.length})`:""}. Coverage is checked against the pages read from your site, instantly and without AI.</p>
    <div class="tw"><table><thead><tr><th><input type="checkbox" id="kw-all" aria-label="Select all shown"></th><th>Keyword</th><th>Your page</th><th title="0–100: search demand, business value and ease">Score</th><th>Volume</th><th>Difficulty</th><th title="How valuable this keyword is to your business, 1–5">Value</th><th>Intent</th><th>Action</th></tr></thead><tbody>
@@ -1350,12 +1484,27 @@ async function openInLibrary(item,tab){ show("library"); await waitFor(()=>$("#l
 function statusPill(r){ if(r.status==="approved") return `<span class="pill pass">Approved${r.approved?` by ${esc(r.approved.by)}`:""}</span>`;
   const cls={ready_for_human_review:"pass",improve_before_publishing:"warn",do_not_publish:"fail"}[r.status]||"warn";
   return `<span class="pill ${cls}">${esc(GATE[r.status]||r.status)}</span>`; }
-async function loadLibrary(){ if(!SITE_ID){$("#lib-out").innerHTML="<p>Add a website first.</p>";return}
-  const rows=await api(`/api/sites/${SITE_ID}/contents`), ccount=await api(`/api/sites/${SITE_ID}/comment-counts`).catch(()=>({}));
-  $("#lib-out").innerHTML=rows.length?`<div class="tw"><table><tr><th>Page</th><th>Keyword</th><th>Searcher wants</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr>${rows.map(r=>`<tr><td><b>${esc(r.title||r.keyword)}</b><br><span class="status">${esc(fmtDate(r.updated_at||r.created_at))}${r.author?` · ${esc(r.author)}`:""}</span></td><td>${esc(r.keyword)}</td><td>${esc(INTENT_LABEL[r.intent]||r.intent)}</td><td>${statusPill(r)}${ccount[r.id]?` <span class="pill warn" title="Open comments">💬 ${ccount[r.id]}</span>`:""}${r.published?` <span class="pill pass" title="Sent to WordPress">in WordPress</span>`:""}</td><td><button class="btn ghost" data-open="${r.id}">Open</button></td></tr>`).join("")}</table></div><div id="lib-view"></div>`:"<p>Nothing generated yet.</p>";
-  $("#lib-out").querySelectorAll("[data-open]").forEach(b=>b.onclick=async()=>{const c=await api(`/api/contents/${b.dataset.open}`);renderItem(c,$("#lib-view")); $("#lib-view").scrollIntoView({behavior:"smooth",block:"start"});});
+let LIB_F={st:"all",q:""};
+async function loadLibrary(){ if(!SITE_ID){$("#lib-out").innerHTML=emptyBox("Add a website first","Pages are written for one of your websites.","site","Add a website");return}
+  const [rows,ccount,wf]=await Promise.all([api(`/api/sites/${SITE_ID}/contents`),api(`/api/sites/${SITE_ID}/comment-counts`).catch(()=>({})),api(`/api/sites/${SITE_ID}/workflow`).catch(()=>({steps:[]}))]);
+  if(!rows.length){ $("#lib-out").innerHTML=`<div class="empty"><b>No pages yet</b>Pages you write appear here, with their scores, comments and approval.<br><button class="btn small" data-go="generate">Write a page</button></div><div id="lib-view"></div>`; bindGo($("#lib-out")); return; }
+  const stage=r=>r.published&&["publish","live"].includes(r.published.status)?"published":r.status==="approved"?"approved":r.status==="ready_for_human_review"?"review":"work";
+  const STG=[["all","All"],["work","Needs work"],["review","Ready for review"],["approved","Approved"],["published","Published"]];
+  const n=k=>k==="all"?rows.length:rows.filter(r=>stage(r)===k).length, PLAT={wordpress:"WordPress",webflow:"Webflow",hubspot:"HubSpot",framer:"Framer"};
+  const steps=(wf&&wf.steps)||[];
+  if(!$("#lib-filters")) $("#lib-out").innerHTML=`<div id="lib-filters"></div><div id="lib-table"></div><div id="lib-view"></div>`;
+  $("#lib-filters").innerHTML=`<div class="row" style="justify-content:space-between;margin-bottom:12px"><div class="tabs2" role="group" aria-label="Filter by stage" style="margin:0;border:0">${STG.map(([k,l])=>`<button data-libf="${k}" aria-pressed="${LIB_F.st===k}">${l} <span class="tcount">${n(k)}</span></button>`).join("")}</div>
+    <input id="lib-q" placeholder="Search pages" aria-label="Search pages" value="${esc(LIB_F.q)}" style="width:min(260px,100%)"></div>`;
+  const draw=()=>{ const q=LIB_F.q.toLowerCase(), list=rows.filter(r=>(LIB_F.st==="all"||stage(r)===LIB_F.st)&&(!q||`${r.title||""} ${r.keyword} ${r.author||""}`.toLowerCase().includes(q)));
+    $("#lib-table").innerHTML=list.length?`<div class="tw"><table class="cards-sm"><tr><th>Page</th><th>Keyword</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr>${list.map(r=>{ const done=new Set((r.signoffs||[]).map(x=>x.step)), left=steps.filter(x=>!done.has(x.name));
+      return `<tr><td><b>${esc(r.title||r.keyword)}</b><br><span class="status">${esc(fmtDate(r.updated_at||r.created_at))}${r.author?` · ${esc(r.author)}`:""}${r.written_with?` · ${esc(PROV_NAME(r.written_with.provider))}`:""}</span></td><td class="sm-hide">${esc(r.keyword)}<br><span class="status">${esc(INTENT_LABEL[r.intent]||r.intent)}</span></td>
+      <td>${statusPill(r)}${steps.length&&r.status!=="approved"?` <span class="pill${left.length?"":" pass"}" title="${left.length?`Waiting for: ${esc(left.map(x=>x.name).join(", "))}`:"All sign-offs given"}">✓ ${steps.length-left.length} of ${steps.length} sign-offs</span>`:""}${ccount[r.id]?` <span class="pill warn" title="Open comments">💬 ${ccount[r.id]}</span>`:""}${r.published?` <span class="pill pass" title="Sent to ${esc(PLAT[r.published.platform]||"your website")}">in ${esc(PLAT[r.published.platform]||"your website")}</span>`:""}${r.compare_of||(r.compares||[]).length?` <span class="pill" title="Has a version written by another AI">compared</span>`:""}${r.publish_on&&!r.published?` <span class="pill" title="Will be published automatically">📅 ${esc(r.publish_on)}</span>`:""}</td>
+      <td><button class="btn ghost" data-open="${r.id}">Open</button></td></tr>`; }).join("")}</table></div>`:emptyBox("Nothing matches","Try another filter or search.");
+    $("#lib-table").querySelectorAll("[data-open]").forEach(b=>b.onclick=async()=>{const c=await api(`/api/contents/${b.dataset.open}`);renderItem(c,$("#lib-view")); $("#lib-view").scrollIntoView({behavior:"smooth",block:"start"});}); };
+  $("#lib-filters").querySelectorAll("[data-libf]").forEach(b=>b.onclick=()=>{ LIB_F.st=b.dataset.libf; $("#lib-filters").querySelectorAll("[data-libf]").forEach(x=>x.setAttribute("aria-pressed",String(x===b))); draw(); });
+  $("#lib-q").oninput=e=>{ LIB_F.q=e.target.value; draw(); };
+  draw();
 }
-
 // rules
 function renderRules(){ if(!RULES)return; const R=RULES;
   $("#rules-out").innerHTML=`<p class="status">Rules version ${esc(R.version)}</p>
@@ -1468,7 +1617,7 @@ function renderSettings(){
   $("#prov-cards").querySelectorAll("[data-prov]").forEach(b=>b.onclick=()=>{SET_PROV=b.dataset.prov;renderSettings();});
   const isMock=SET_PROV==="mock", isLocal=SET_PROV==="local", isOllama=SET_PROV==="ollama", info=LLM.PROVIDERS[SET_PROV];
   $("#key-field").classList.toggle("hidden",isLocal); $("#set-model").closest(".field").classList.toggle("hidden",isLocal);
-  $("#local-box").classList.toggle("hidden",!isLocal); $("#ollama-box").classList.toggle("hidden",!isOllama);
+  $("#local-box").classList.toggle("hidden",!isLocal); $("#ollama-box").classList.toggle("hidden",!isOllama); $("#free-quality").classList.toggle("hidden",!isLocal&&!isOllama); $("#local-quality").value=["fast","best"].includes(st.localQuality)?st.localQuality:"balanced";
   $("#web-row").classList.toggle("hidden",isLocal||isOllama||isMock);
   const keyless=isLocal||isOllama||isMock; $("#set-show").classList.toggle("hidden",isOllama); $("#remember-row").classList.toggle("hidden",keyless); $("#key-note").classList.toggle("hidden",keyless);
   $("#model-hint").textContent=isOllama?"(click \"Load models\" to list the models installed in Ollama)":"(click \"Load models\" to see what your key can use)";
@@ -1486,7 +1635,12 @@ function renderSettings(){
     LLM.webgpuSupported().then(g=>{
       $("#local-check").innerHTML=g.ok?`<span class="pass">✓ This computer can run the built-in AI.</span>${g.fallback?' <span class="warn">It will use a slow software fallback, so expect long waits.</span>':""}${ls.loaded?` Running now: <b>${esc(LLM.LOCAL_MODELS.find(m=>m.id===ls.loaded)?.name||ls.loaded)}</b>.`:""}`
         :`<span class="fail">This browser can't run the built-in AI.</span> ${esc(g.why)} Use a recent Chrome or Edge on a computer, or choose Ollama or an API provider.`;
-      $("#local-load").disabled=!g.ok; });
+      $("#local-load").disabled=!g.ok;
+      const rec=LLM.recommendLocalModel(g), sel=$("#local-model").value;
+      $("#local-rec").innerHTML=g.ok?[rec?`Suggested for this computer: <b>${esc(rec.name)}</b>. ${esc(rec.why)}${rec.id!==sel?` <button class="btn ghost small" type="button" id="local-userec">Use ${esc(rec.name)}</button>`:""}`:"",
+        !g.f16?"This graphics chip doesn't do 16-bit maths, so the 32-bit version of each model is used (about 30% bigger download, same writing).":""].filter(Boolean).join("<br>"):"";
+      const ur=$("#local-userec"); if(ur) ur.onclick=()=>{ $("#local-model").value=rec.id; $("#local-model").onchange(); ur.remove(); }; });
+    $("#local-think").checked=!!st.localThink; $("#local-thread").checked=!st.localNoWorker; renderLocalSpeed();
     LLM.localModelCached($("#local-model").value).then(c=>{ if(c&&!ls.loaded) $("#local-status").textContent="Already downloaded: starting takes about a minute."; }).catch(()=>{});
   }
   if(isOllama) $("#ollama-origin-cmd").textContent=`launchctl setenv OLLAMA_ORIGINS "${location.origin}"`;
@@ -1495,9 +1649,10 @@ function renderSettings(){
 }
 function collectSettings(){
   const st=LLM.getSettings(); st.provider=SET_PROV;
-  if(SET_PROV==="local") st.models.local=$("#local-model").value;
+  if(SET_PROV==="local"){ st.models.local=$("#local-model").value; st.localThink=$("#local-think").checked; st.localNoWorker=!$("#local-thread").checked; if(!st.localNoWorker){ try{localStorage.removeItem("ce-local-noworker");}catch{} } }
   else if(SET_PROV==="ollama"){ st.ollamaUrl=$("#set-key").value.trim()||LLM.PROVIDERS.ollama.defaultUrl; if($("#set-model").value) st.models.ollama=$("#set-model").value; }
   else if(SET_PROV!=="mock"){ st.keys[SET_PROV]=$("#set-key").value.trim(); if($("#set-model").value) st.models[SET_PROV]=$("#set-model").value; }
+  if(SET_PROV==="local"||SET_PROV==="ollama") st.localQuality=$("#local-quality").value;
   st.webSearch=$("#set-web").checked; st.remember=$("#set-remember").checked; return st;
 }
 $("#set-show").onclick=()=>{const k=$("#set-key");k.type=k.type==="password"?"text":"password";$("#set-show").textContent=k.type==="password"?"Show":"Hide";};
@@ -1509,6 +1664,12 @@ $("#set-save").onclick=async()=>{ LLM.saveSettings(collectSettings()); updatePil
       LLM.saveSettings({...st,models:{...(st.models||{}),openai:pick}}); updatePill(); renderSettings();
       $("#set-status").textContent=`Saved. “${cur}” isn't available on your OpenAI account, so it now uses “${pick}”. You can choose another with Load models.`; } }
   catch(e){ $("#set-status").textContent=`Saved, but OpenAI didn't accept the key: ${e.message}`; } };
+// how fast the built-in AI runs on this computer, in plain words
+function renderLocalSpeed(){ const el=$("#local-speed"); if(!el) return; const sp=LLM.localStatus().speed;
+  if(!sp||!sp.tps){ el.textContent=""; return; } const wpm=Math.round(sp.tps*60*0.75), name=LLM.LOCAL_MODELS.find(m=>m.id===sp.model)?.name||sp.model;
+  el.innerHTML=`Speed on this computer: <b>about ${wpm.toLocaleString()} words a minute</b> with ${esc(name)} (${sp.tps} tokens/s${sp.worker?", background thread":""}). A full page takes roughly ${Math.max(2,Math.round(5200/wpm+3))} minutes including planning and checks.${wpm<250?" That's slow: a smaller model, or closing other tabs, will help.":""}`; }
+window.addEventListener("local-ai-speed",()=>renderLocalSpeed());
+window.addEventListener("local-ai-switched",e=>{ toast(`${e.detail.from} needed more graphics memory than this computer has free, so the built-in AI switched to ${e.detail.to} (already downloaded).`); if(CURRENT==="settings") renderSettings(); updatePill(); });
 $("#local-model").onchange=()=>{ $("#local-status").textContent=""; LLM.localModelCached($("#local-model").value).then(c=>{ if(c) $("#local-status").textContent="Already downloaded: starting takes about a minute."; }); };
 window.addEventListener("local-ai-progress",e=>{ const bar=$("#local-bar"); if(!bar) return; bar.classList.remove("hidden"); bar.querySelector("i").style.width=Math.round((e.detail.progress||0)*100)+"%"; $("#local-status").textContent=(e.detail.text||"").replace(/\[.*?\]\s*/,"").slice(0,140); });
 $("#local-load").onclick=()=>busy($("#local-load"),$("#local-status"),"Preparing…",async()=>{
@@ -1532,7 +1693,27 @@ $("#set-test").onclick=()=>busy($("#set-test"),$("#set-status"),"Testing…",asy
   $("#set-status").textContent= r&&r.ok ? `Connected to ${PROV.find(p=>p[0]===st.provider)[1]} (${updatePill(),$("#ai-pill").textContent.split("· ")[1]||LLM.activeModel(st)}).` : "Connected, but the reply was unexpected.";
 });
 $("#set-token-save").onclick=()=>{const st=LLM.getSettings();st.crawlToken=$("#set-token").value.trim();LLM.saveSettings(st);$("#set-token-save").textContent="Saved";setTimeout(()=>$("#set-token-save").textContent="Save",1500);};
-$("#data-export").onclick=async()=>{ download(`content-engine-backup-${new Date().toISOString().slice(0,10)}.json`, JSON.stringify(await store.exportAll()), "application/json"); $("#data-status").textContent="Backup downloaded. It doesn't include your API key."; };
+$("#data-export").onclick=async()=>{ download(`content-engine-backup-${new Date().toISOString().slice(0,10)}.json`, JSON.stringify(await store.exportAll()), "application/json"); BK.markDownloaded(); $("#data-status").textContent="Backup downloaded. It doesn't include your API key."; };
+// scheduled publishing: approved pages with a send date are sent to the connected website on that day, while the app is open
+async function runScheduledPublishing(){ if(READONLY) return; const today=new Date().toISOString().slice(0,10), sent=[], failed=[];
+  for(const site of await api("/api/sites").catch(()=>[])){ if(!CMS.configured(site.id)) continue;
+    const due=(await api(`/api/sites/${site.id}/contents`).catch(()=>[])).filter(c=>c.publish_on&&c.publish_on<=today&&c.status==="approved"&&!(c.published&&["publish","live"].includes(c.published.status))&&!(c.published&&c.published.at>Date.parse(c.publish_on)));
+    for(const c of due){ try{ const item=await api(`/api/contents/${c.id}`), r=await CMS.send(site.id,item);
+        await api(`/api/sites/${site.id}/contents/${c.id}/published`,{method:"POST",body:JSON.stringify({...r,platform:r.platform||"wordpress",by:"schedule"})});
+        await api(`/api/sites/${site.id}/contents/${c.id}/publish-on`,{method:"POST",body:JSON.stringify({date:"",done:true})}); sent.push(c.title||c.keyword); }
+      catch(e){ failed.push(c.title||c.keyword); await api(`/api/sites/${site.id}/contents/${c.id}/publish-on`,{method:"POST",body:JSON.stringify({date:c.publish_on,error:e.message})}).catch(()=>{}); } } }
+  if(sent.length) toast(`Sent as scheduled: ${sent.slice(0,3).map(x=>`“${x}”`).join(", ")}${sent.length>3?` and ${sent.length-3} more`:""}.`);
+  if(failed.length) toast(`Couldn't send ${failed.length} scheduled page${failed.length>1?"s":""}: open My pages to see why.`,"error"); }
+setTimeout(()=>{ runScheduledPublishing().catch(()=>{}); setInterval(()=>runScheduledPublishing().catch(()=>{}),30*60e3); },20000);
+// automatic snapshots: a weekly one in the background, and a list to restore or download
+async function renderSnaps(){ const o=$("#snap-out"); if(!o) return; let l=[]; try{ l=await BK.list(); }catch{ o.innerHTML=`<p class="status">This browser doesn't allow automatic backups.</p>`; return; }
+  o.innerHTML=l.length?`<div class="tw"><table><tr><th>Saved</th><th>Kind</th><th>Size</th><th><span class="sr-only">Actions</span></th></tr>${l.map(x=>`<tr><td>${esc(fmtDate(x.at))}</td><td>${esc(x.kind)}</td><td>${Math.max(1,Math.round(x.size/1024)).toLocaleString()} KB</td><td><div class="row" style="gap:6px">${READONLY?"":`<button class="btn ghost small" data-snapr="${x.id}">Restore</button>`}<button class="btn ghost small" data-snapd="${x.id}">Download</button></div></td></tr>`).join("")}</table></div>`
+    :`<p class="status">No automatic backup yet. The first one is saved a few seconds after you start using the app. <button class="btn ghost small" id="snap-now">Save one now</button></p>`;
+  o.querySelectorAll("[data-snapd]").forEach(b=>b.onclick=async()=>{ const f=await BK.download(+b.dataset.snapd); download(f.name,f.text,"application/json"); BK.markDownloaded(); });
+  o.querySelectorAll("[data-snapr]").forEach(b=>{ let arm=false; b.onclick=async()=>{ if(!arm){ arm=true; b.textContent="Click again to replace today's data"; setTimeout(()=>{arm=false;b.textContent="Restore";},4000); return; }
+    b.disabled=true; b.textContent="Restoring…"; try{ await BK.restore(+b.dataset.snapr); $("#data-status").textContent="Restored. Reloading…"; setTimeout(()=>location.reload(),600); }catch(e){ $("#data-status").textContent=e.message; b.disabled=false; } }; });
+  const sn=$("#snap-now"); if(sn) sn.onclick=async()=>{ sn.disabled=true; await BK.take("weekly"); renderSnaps(); }; }
+setTimeout(()=>{ (window.requestIdleCallback||(f=>setTimeout(f,0)))(()=>BK.auto().then(r=>{ if(r&&CURRENT==="settings") renderSnaps(); })); },15000);
 $("#data-import").onchange=async e=>{ const f=e.target.files[0]; if(!f) return;
   try{ await store.importAll(JSON.parse(await f.text())); $("#data-status").textContent="Restored. Reloading…"; setTimeout(()=>location.reload(),600);}catch(err){ $("#data-status").textContent=err.message; $("#data-status").classList.add("err"); } };
 let clearArm=false;
@@ -1952,9 +2133,9 @@ async function loadCalendar(){
         <button class="btn ghost small" data-cedit="${c.id}" aria-label="Owner and due date">✎</button></div>
       ${CAL_EDIT===c.id?`<div style="margin-top:6px"><input data-ceo value="${esc(c.owner||"")}" list="cal-owners" placeholder="Owner" aria-label="Owner" style="width:100%;margin-bottom:4px"><input data-ced type="date" value="${esc(c.due||"")}" aria-label="Due date" style="width:100%;margin-bottom:4px"><div class="row" style="gap:4px"><button class="btn small" data-cesave="${c.id}">Save</button><button class="btn ghost small" data-cecancel>Cancel</button></div></div>`:""}`}</div>`; };
   if(CAL_VIEW==="board"){
-    $("#cal-out").innerHTML=`${filters}<div class="cal-board">${STAGES_UI.map(st=>{ const list=cards.filter(c=>c.stage===st).sort((a,b)=>(a.due||"9999").localeCompare(b.due||"9999"));
+    $("#cal-out").innerHTML=`${filters}<p class="hint" style="margin:0 0 10px">Drag Idea, Brief and Writing cards between columns, or use their menu. Cards for written pages move by themselves as the page is reviewed, approved and published.</p><div class="cal-board">${STAGES_UI.map(st=>{ const list=cards.filter(c=>c.stage===st).sort((a,b)=>(a.due||"9999").localeCompare(b.due||"9999"));
       return `<div class="cal-col" data-stage="${st}"><h3><span>${STAGE_LABEL[st]}</span><span class="status">${list.length}</span></h3>${list.map(card).join("")||`<p class="status" style="margin:4px">Nothing here</p>`}</div>`; }).join("")}</div>
-      <p class="status">Drag Idea, Brief and Writing cards between those columns (or use their menu). Cards for written pages move by themselves as the page is reviewed, approved and published.</p>`;
+`;
   } else {
     const [y,m]=CAL_MONTH.split("-").map(Number), first=new Date(Date.UTC(y,m-1,1)), days=new Date(Date.UTC(y,m,0)).getUTCDate(), lead=(first.getUTCDay()+6)%7;
     const cells=[...Array(lead).fill(null),...Array.from({length:days},(_,i)=>`${CAL_MONTH}-${String(i+1).padStart(2,"0")}`)];
@@ -2052,7 +2233,7 @@ const rkSpark=(pts,w=110,h=28)=>{ const v=pts.filter(p=>p.pos!=null); if(v.lengt
 const rkChg=c=>c==null?"–":c===0?"0":`<span class="${c>0?"pass":"fail"}">${c>0?"▲":"▼"} ${Math.abs(c)}</span>`;
 async function loadRanks(force=false){ await loadAnn();
   const box=$("#rk-out"); if(!SITE_ID) return; const id=SITE_ID, conn=await GSCC.get(id);
-  if(!conn||!conn.property){ box.innerHTML=`<div class="panel">${emptyBox("Connect Search Console","Daily positions come from your Search Console connection (zip exports don't include daily data per search).")}<p style="margin:0"><button class="btn" data-rkconn>Connect under Import &amp; connect</button></p></div>`; box.querySelector("[data-rkconn]").onclick=()=>gsTab("import"); return; }
+  if(!conn||!conn.property){ box.innerHTML=`<div class="panel">${emptyBox("Connect Search Console","Daily positions come from your Search Console connection (zip exports don't include daily data per search).","gsc","Connect Search Console")}<p style="margin:0"><button class="btn" data-rkconn>Connect under Import &amp; connect</button></p></div>`; box.querySelector("[data-rkconn]").onclick=()=>gsTab("import"); return; }
   let snap=await RANKS.get(id);
   const topOn=localStorage.getItem(`ce-rk-top:${id}`)==="1";
   let kws=(await api(`/api/sites/${id}/keywords`).catch(()=>[])).map(k=>k.keyword);
@@ -2472,7 +2653,7 @@ async function renderSchema(){taCountsSoon();
 const SEC_COLORS=["var(--c1)","var(--c2)","var(--c3)","var(--c4)","var(--c6)","var(--c5)"];
 async function renderLinks(fresh=false){taCountsSoon();
   const box=$("#ta-links"); if(!box||!SITE_ID) return; const m=await api(`/api/sites/${SITE_ID}/links${fresh?"?fresh=1":""}`);
-  if(m.pages<5){ box.innerHTML=emptyBox("Read more pages first","The link map needs at least 5 pages read from your site."); return; }
+  if(m.pages<5){ box.innerHTML=emptyBox("Read more pages first","The link map needs at least 5 pages read from your site.","site","Read more pages"); return; }
   const R=m.rows, orphans=R.filter(r=>r.url!==m.home&&r.inbound===0), deep=R.filter(r=>r.depth!=null&&r.depth>=4), unreach=R.filter(r=>r.depth==null&&r.url!==m.home);
   const partial=m.coverage<0.8, orphanLabel=partial?"pages with no links from the pages read":"orphan pages (no links to them)";
   const avgDepth=(()=>{ const d=R.filter(r=>r.depth!=null).map(r=>r.depth); return d.length?(d.reduce((a,b)=>a+b,0)/d.length).toFixed(1):"–"; })();
@@ -2970,19 +3151,25 @@ async function wzRender(step){
 }
 
 // ---------- accounts: sign-in screens, workspace switcher, roles ----------
-function gate(html){ $("#gate-card").innerHTML=html; $("#gate").classList.remove("hidden"); const f=$("#gate-card input"); if(f) f.focus(); }
+function gate(html){ $("#gate-card").innerHTML=html; $("#gate").classList.remove("hidden"); const f=$("#gate-card input"); if(f) f.focus({preventScroll:true}); gateChecks(); }
+// the landing page's release gate: its checks tick once, then "Ready to publish" (all at once for people who prefer less motion)
+let GATE_TICKED=false;
+function gateChecks(){ if(GATE_TICKED) return; GATE_TICKED=true; const items=[...document.querySelectorAll("#gate .lp-checks li")], box=document.querySelector("#gate .lp-gate"); if(!box) return;
+  const still=window.matchMedia&&matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if(still){ items.forEach(li=>li.classList.add("ok")); box.classList.add("done"); return; }
+  items.forEach((li,i)=>setTimeout(()=>{ li.classList.add("ok"); if(i===items.length-1) setTimeout(()=>box.classList.add("done"),250); },450+i*380)); }
 function gateForm(onSubmit){ const form=$("#gate-card form"), st=$("#gate-status");
   form.onsubmit=async e=>{ e.preventDefault(); const b=form.querySelector("button[type=submit]"); b.disabled=true; st.className="status spin"; st.textContent="Working…";
     try{ await onSubmit(Object.fromEntries(new FormData(form))); }catch(err){ st.className="status err"; st.textContent=err.message; b.disabled=false; } }; }
 async function showGate(g){
-  const brand=`<p class="status" style="margin:0 0 16px">Content Engine</p>`;
-  if(g.gate==="login"){ gate(`${brand}<h1 id="gate-title">Sign in</h1><p class="status">Use the email and password for your account.</p>
+  const brand="";
+  if(g.gate==="login"){ gate(`${brand}<h2 id="gate-title">Sign in</h2><p class="status">Use the email and password for your account.</p>
       <form><div class="field"><label for="gl-e">Email</label><input id="gl-e" name="email" type="email" autocomplete="username" required></div>
       <div class="field"><label for="gl-p">Password</label><input id="gl-p" name="password" type="password" autocomplete="current-password" required></div>
       <button class="btn" type="submit">Sign in</button> <span id="gate-status" class="status" role="status"></span></form>
       <p class="status" style="margin-top:16px">No account? Ask an owner or admin of your workspace for an invitation link.</p>`);
     gateForm(f=>AUTH.login(f.email,f.password)); }
-  else if(g.gate==="setup"){ gate(`${brand}<h1 id="gate-title">Set up accounts</h1><p class="status">Create the first owner account. You'll need the setup code from your Netlify settings (AUTH_SETUP_CODE).</p>
+  else if(g.gate==="setup"){ gate(`${brand}<h2 id="gate-title">Set up accounts</h2><p class="status">Create the first owner account. You'll need the setup code from your Netlify settings (AUTH_SETUP_CODE).</p>
       <form><div class="field"><label for="gs-c">Setup code</label><input id="gs-c" name="code" type="password" required></div>
       <div class="field"><label for="gs-n">Your name</label><input id="gs-n" name="name" autocomplete="name" required></div>
       <div class="field"><label for="gs-e">Email</label><input id="gs-e" name="email" type="email" autocomplete="username" required></div>
@@ -2990,13 +3177,13 @@ async function showGate(g){
       <div class="field"><label for="gs-w">First workspace name</label><input id="gs-w" name="workspace" placeholder="e.g. your company, or a client" required></div>
       <button class="btn" type="submit">Create owner account</button> <span id="gate-status" class="status" role="status"></span></form>`);
     gateForm(f=>AUTH.setup(f)); }
-  else if(g.gate==="invite"){ let info; try{ info=await AUTH.inviteInfo(g.token); }catch(e){ gate(`${brand}<h1 id="gate-title">Invitation</h1><p class="err">${esc(e.message)}</p><button class="btn ghost" id="gate-home">Go to sign in</button>`); $("#gate-home").onclick=()=>{ history.replaceState(null,"",location.pathname); location.reload(); }; return; }
-    gate(`${brand}<h1 id="gate-title">Join ${esc(info.workspace)}</h1><p class="status">You've been invited as <b>${esc(AUTH.ROLE_LABEL[info.role]||info.role)}</b> with ${esc(info.email)}.</p>
+  else if(g.gate==="invite"){ let info; try{ info=await AUTH.inviteInfo(g.token); }catch(e){ gate(`${brand}<h2 id="gate-title">Invitation</h2><p class="err">${esc(e.message)}</p><button class="btn ghost" id="gate-home">Go to sign in</button>`); $("#gate-home").onclick=()=>{ history.replaceState(null,"",location.pathname); location.reload(); }; return; }
+    gate(`${brand}<h2 id="gate-title">Join ${esc(info.workspace)}</h2><p class="status">You've been invited as <b>${esc(AUTH.ROLE_LABEL[info.role]||info.role)}</b> with ${esc(info.email)}.</p>
       <form>${info.has_account?`<div class="field"><label for="gi-p">Your password</label><input id="gi-p" name="password" type="password" autocomplete="current-password" required></div>`
         :`<div class="field"><label for="gi-n">Your name</label><input id="gi-n" name="name" autocomplete="name" required></div><div class="field"><label for="gi-p">Choose a password <span>(at least 10 characters)</span></label><input id="gi-p" name="password" type="password" autocomplete="new-password" minlength="10" required></div>`}
       <button class="btn" type="submit">${info.has_account?"Sign in and join":"Create account and join"}</button> <span id="gate-status" class="status" role="status"></span></form>`);
     gateForm(f=>AUTH.acceptInvite(g.token,f.name||"",f.password)); }
-  else if(g.gate==="no-workspace"){ gate(`${brand}<h1 id="gate-title">No workspace yet</h1><p class="status">You're signed in, but you're not a member of any workspace. Ask an owner or admin to invite you.</p><button class="btn ghost" id="gate-out">Sign out</button>`); $("#gate-out").onclick=()=>AUTH.logout(); }
+  else if(g.gate==="no-workspace"){ gate(`${brand}<h2 id="gate-title">No workspace yet</h2><p class="status">You're signed in, but you're not a member of any workspace. Ask an owner or admin to invite you.</p><button class="btn ghost" id="gate-out">Sign out</button>`); $("#gate-out").onclick=()=>AUTH.logout(); }
 }
 function applyAccount(){
   const st=AUTH.state(); if(!st.accounts||!st.workspace) return;
@@ -3073,6 +3260,10 @@ async function renderAccountPanel(){
     else show("home"); }
   const wz=wzGet(), nSites=(await api("/api/sites").catch(()=>[])).length;
   const noWizard=new URLSearchParams(location.search).has("nowizard");   // for automated tests
+  // from the landing page's "Plan this page" box: /app#write=<search> opens Write a page with the search filled in
+  const wq=(location.hash.match(/^#write=(.+)$/)||[])[1];
+  if(wq){ history.replaceState(null,"",location.pathname+location.search); if(nSites&&!READONLY){ show("generate"); const kw=$("#g-kw"); if(kw){ kw.value=decodeURIComponent(wq).replace(/\+/g," ").slice(0,120); kw.dispatchEvent(new Event("input",{bubbles:true})); kw.focus(); } return; }
+    toast(`Add your website first, then write “${decodeURIComponent(wq).replace(/\+/g," ").slice(0,80)}”.`); }
   if(!noWizard&&!READONLY&&!wz.done&&!wz.dismissed&&(nSites===0||(wz.step&&wz.step!=="ai"&&wz.siteId))) openWizard();
 })();
 
@@ -3170,6 +3361,7 @@ const CMD=[
  ["Websites","Setup","add website sites domains",goScreen("site")],
  ["Add a website","Setup → Websites","new site read website crawl",goScreen("site","#s-url")],
  ["Knowledge base","Setup","facts documents knowledge sources",goScreen("kb")],
+ ["Teach the AI","Setup","train learn style examples rules memory improve writing quality model",goScreen("teach")],
  ["Rules","Setup","google rules guidelines seo thresholds",goScreen("rules")],
 ];
 let CMD_SEL=0, CMD_RES=[], CMD_PREV=null;
@@ -3205,8 +3397,8 @@ let SRC_EXCLUDE={kw:"",urls:new Set()};
 { const fb=$("#g-findsrc"); if(fb) fb.onclick=()=>{ if(!needSite($("#g-srcst"))) return; const kw=$("#g-kw").value.trim(); if(!kw){ $("#g-srcst").textContent="Type the main keyword first."; return; }
   busy(fb,$("#g-srcst"),"Finding and reading sources…",async()=>{ const r=await api(`/api/sites/${SITE_ID}/research/preview`,{method:"POST",body:JSON.stringify({keyword:kw,source_urls:$("#g-sources").value.split(/\s+/).filter(Boolean)}),onProgress:t=>{ $("#g-srcst").textContent=t; }});
     if(SRC_EXCLUDE.kw!==kw) SRC_EXCLUDE={kw,urls:new Set()};
-    $("#g-srcst").textContent=r.sources.length?`${r.sources.length} source${r.sources.length>1?"s":""} will be read${r.reused?" (found in the last 24 hours)":""}. Untick any you don't want.`:"No sources found. Add web addresses above, or a free search key in Settings → AI.";
-    $("#g-srclist").innerHTML=r.sources.length?`<ul class="clean" style="margin:6px 0">${r.sources.map(x=>`<li style="margin:3px 0"><label class="check" style="margin:0"><input type="checkbox" data-srcu="${esc(x.url)}" ${SRC_EXCLUDE.urls.has(x.url)?"":"checked"}> <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a> <span class="status">· ${esc(x.via)} · ${fmtN(x.words)} words</span></label></li>`).join("")}</ul>${(r.notes||[]).length?`<p class="status" style="margin:0">${r.notes.map(esc).join(" ")}</p>`:""}`:"";
+    $("#g-srcst").textContent=r.sources.length?`Read ${r.sources.length} page${r.sources.length>1?"s":""}${r.sources.some(x=>/^Google/.test(x.via))?", starting with the ones that rank on Google":""}${r.reused?" (found in the last 24 hours)":""}. The page is written from these: untick any you don't want.`:"No sources found. Add web addresses above, or a free Google search key (Serper) in Settings → Web search.";
+    $("#g-srclist").innerHTML=r.sources.length?`<ul class="clean" style="margin:6px 0">${r.sources.map(x=>`<li style="margin:3px 0"><label class="check" style="margin:0"><input type="checkbox" data-srcu="${esc(x.url)}" ${SRC_EXCLUDE.urls.has(x.url)?"":"checked"}> <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a> <span class="status">· ${esc(x.via)}${x.date?` · ${esc(x.date)}`:""} · ${fmtN(x.words)} words</span></label></li>`).join("")}</ul>${r.google&&(r.google.questions||[]).length?`<p class="status" style="margin:4px 0"><b>Google's “People also ask”</b> (the page will answer these): ${r.google.questions.map(q=>esc(q.question)).join(" · ")}</p>`:""}${r.google&&(r.google.related||[]).length?`<p class="status" style="margin:4px 0"><b>Related Google searches:</b> ${r.google.related.map(esc).join(" · ")}</p>`:""}${(r.notes||[]).length?`<p class="status" style="margin:0">${r.notes.map(esc).join(" ")}</p>`:""}`:"";
     $("#g-srclist").querySelectorAll("[data-srcu]").forEach(c=>c.onchange=()=>{ c.checked?SRC_EXCLUDE.urls.delete(c.dataset.srcu):SRC_EXCLUDE.urls.add(c.dataset.srcu); }); }); }; }
 
 // ---------- free keyword numbers (Bing) and real searches (autocomplete) ----------
@@ -3246,7 +3438,7 @@ let SRC_EXCLUDE={kw:"",urls:new Set()};
 // ---------- Home: This week (the 5 things that gain or protect the most clicks) ----------
 let TW=null;
 async function renderThisWeek(){ const out=$("#home-out"); if(!out||!SITE_ID) return;
-  let box=out.querySelector("[data-tw]"); if(!box){ box=document.createElement("div"); box.setAttribute("data-tw",""); out.prepend(box); }
+  let box=out.querySelector("[data-tw]"); if(!box){ box=document.createElement("div"); box.setAttribute("data-tw",""); const kp=out.querySelector(".grid4"); if(kp) kp.after(box); else out.prepend(box); }
   TW=await api(`/api/sites/${SITE_ID}/this-week`);
   const eff={low:"quick",medium:"a few hours",high:"a day or more"};
   const imp=x=>x.clicks==null?(x.pages?`<span class="pill warn">${fmtN(x.pages)} page${x.pages>1?"s":""}</span>`:""):x.protects?`<span class="pill" title="Clicks these pages get now">protects ~${fmtN(x.clicks)} clicks/month</span>`:`<span class="pill pass" title="${x.rough?"A rough estimate":"Estimated from your Search Console data"}">${x.rough?"roughly ":""}+${fmtN(x.clicks)} clicks/month</span>`;
@@ -3317,7 +3509,7 @@ function renderHubspotForm(site,box,c,choose){
 { const k=$("#opr-key"); if(k){ k.value=LLM.getSettings().oprKey||""; $("#opr-save").onclick=()=>{ const v=k.value.trim(); if(v&&!/^[A-Za-z0-9]{20,80}$/.test(v)){ $("#opr-status").textContent="That doesn't look like an Open PageRank key."; return; }
   const st=LLM.getSettings(); st.oprKey=v; LLM.saveSettings(st); $("#opr-status").textContent=v?"Saved. Check backlinks again to see each website's strength.":"Removed."; }; } }
 async function renderBacklinks(){ const box=$("#ta-bl"); if(!box||!SITE_ID) return;
-  if(!BL_READY()){ box.innerHTML=`<div class="panel">${emptyBox("Who links to your site","Free with your Bing Webmaster Tools API key: the websites and pages linking to you, their anchor text, new and lost links, and linked pages that now return an error.")}<p style="margin:0"><button class="btn" id="bl-set">Add the Bing key (Settings → Google &amp; Bing)</button></p></div>`; $("#bl-set").onclick=()=>{ SET_TAB="google"; show("settings"); }; return; }
+  if(!BL_READY()){ box.innerHTML=`<div class="panel">${emptyBox("Who links to your site","Free with your Bing Webmaster Tools API key: the websites and pages linking to you, their anchor text, new and lost links, and linked pages that now return an error.","settings","Add the Bing key")}<p style="margin:0"><button class="btn" id="bl-set">Add the Bing key (Settings → Google &amp; Bing)</button></p></div>`; $("#bl-set").onclick=()=>{ SET_TAB="google"; show("settings"); }; return; }
   const b=await api(`/api/sites/${SITE_ID}/backlinks`).catch(()=>null), stren=v=>v==null?"–":`<span class="${v>=5?"pass":v<3?"warn":""}">${v.toFixed(1)}</span>`;
   const path=u=>String(u).replace(/^https?:\/\/[^/]+/,"")||"/", kinds=["brand","keyword","web address","generic","other","no text (image link)"];
   box.innerHTML=`<div class="panel"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Backlinks</h2><div class="row" style="gap:6px"><button class="btn" id="bl-run">${b?"Check again":"Check backlinks (Bing)"}</button></div></div>
@@ -3373,3 +3565,75 @@ async function renderFull(prog){ const box=$("#ta-full"); if(!box||!SITE_ID) ret
   }
 }
 let FC_T=null; function renderFullSoon(p){ if(FC_T) return; FC_T=setTimeout(()=>{ FC_T=null; renderFull(p).catch(()=>{}); },600); }
+
+// ---------- a Google-style result preview: measured in pixels, cut off where Google would ----------
+let SERP_CTX=null;
+function pxWidth(t,font){ SERP_CTX=SERP_CTX||document.createElement("canvas").getContext("2d"); SERP_CTX.font=font; return SERP_CTX.measureText(t).width; }
+function cutPx(t,max,font){ if(pxWidth(t,font)<=max) return {text:t,cut:false}; let s=t; while(s.length>1&&pxWidth(s+"…",font)>max) s=s.slice(0,-1); return {text:s.replace(/\s+\S*$/,"")+" …",cut:true}; }
+function serpCard(o,slug,k){ const host=(()=>{ try{ return new URL(CURRENT_SITE?.url||window._siteUrl||"").hostname.replace(/^www\./,""); }catch{ return "your-site.com"; } })();
+  const t=cutPx(o.title||"",580,"20px arial"), d=String(o.description||""), dc=d.length>158?{text:d.slice(0,155).replace(/\s+\S*$/,"")+" …",cut:true}:{text:d,cut:false};
+  const tl=(o.title||"").length, dl=d.length, warnT=tl>60||t.cut, warnD=dl<120||dl>158;
+  return `<div style="border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:0 0 8px;background:var(--panel)">
+    <div class="row" style="justify-content:space-between;gap:8px;margin-bottom:6px"><span class="status">${k===0?"Now":`Option ${k}${o.angle?` (${esc(o.angle)})`:""}`}</span>${k===0?"":`<button class="btn small" data-tuse="${k}">Use this</button>`}</div>
+    <div style="font:14px arial,sans-serif;color:#4d5156">${esc(host)} › ${esc(slug||"")}</div>
+    <div style="font:20px arial,sans-serif;color:#1a0dab;line-height:1.3;margin:2px 0">${esc(t.text)}</div>
+    <div style="font:14px arial,sans-serif;color:#4d5156;line-height:1.58">${esc(dc.text)}</div>
+    <div class="status" style="margin-top:6px;font-size:12.5px"><span class="${warnT?"warn":"pass"}">Title ${tl} characters${t.cut?", cut off in Google":""}</span> · <span class="${warnD?"warn":"pass"}">Description ${dl} characters${dc.cut?", cut off":dl<120?", a little short":""}</span></div></div>`; }
+
+// ---------- ratings on a draft (👎 reasons become rules in Teach the AI) ----------
+function renderRate(item,el){ const box=el.querySelector("[data-rate-line]"); if(!box||READONLY) return; const R=item.rating;
+  if(R){ box.innerHTML=`<p class="status" style="margin:6px 0">You rated this draft: <b>${R.good?"👍 Good":"👎 Needs work"}</b>${R.reasons?.length?` (${R.reasons.map(r=>esc(TEACH_REASONS[r]||r)).join(", ")})`:""}. <button class="linkbtn" data-rerate>Change</button></p>`; box.querySelector("[data-rerate]").onclick=()=>{ item.rating=null; renderRate(item,el); }; return; }
+  box.innerHTML=`<div class="row" style="gap:8px;margin:6px 0;flex-wrap:wrap"><span class="status">How was this draft?</span><button class="btn ghost small" data-rgood>👍 Good</button><button class="btn ghost small" data-rbad>👎 Needs work</button><span class="status" data-rst role="status"></span></div><div data-rmore></div>`;
+  const send=async(good,reasons=[],note="")=>{ await api(`/api/sites/${SITE_ID}/contents/${item.id}/rate`,{method:"POST",body:JSON.stringify({good,reasons,note})}); item.rating={good,reasons,note}; renderRate(item,el); toast(good?"Thanks: noted as a good draft.":"Thanks: the AI will follow this from now on (Teach the AI).") };
+  box.querySelector("[data-rgood]").onclick=()=>send(true);
+  box.querySelector("[data-rbad]").onclick=()=>{ const m=box.querySelector("[data-rmore]"); m.innerHTML=`<div class="panel" style="padding:12px 14px;margin:4px 0 8px"><p class="status" style="margin:0 0 6px">What was wrong? The AI learns from this.</p><div class="row" style="flex-wrap:wrap;gap:10px">${Object.entries(TEACH_REASONS).map(([k,l])=>`<label class="check" style="margin:0"><input type="checkbox" data-rr="${k}"> ${esc(l)}</label>`).join("")}</div>
+      <input data-rnote placeholder="Anything else? e.g. always mention the free plan" style="margin-top:8px" aria-label="Other feedback"><div class="row" style="margin-top:8px"><button class="btn small" data-rsave>Save feedback</button></div></div>`;
+    m.querySelector("[data-rsave]").onclick=()=>{ const rs=[...m.querySelectorAll("[data-rr]:checked")].map(x=>x.dataset.rr), note=m.querySelector("[data-rnote]").value.trim(); if(!rs.length&&!note){ box.querySelector("[data-rst]").textContent="Tick a reason or write a note."; return; } send(false,rs,note); }; };
+}
+const TEACH_REASONS={generic:"Too generic",tone:"Wrong tone",long:"Too long or repetitive",short:"Too thin",inaccurate:"Inaccurate or made up",structure:"Poor structure",salesy:"Too salesy"};
+// ---------- Teach the AI ----------
+async function renderTeach(){ const box=$("#te-out"); if(!box) return; if(!SITE_ID){ box.innerHTML=`<div class="panel">${emptyBox("Add a website first","Teach the AI works per website, so each brand gets its own style.","site","Add a website")}</div>`; return; }
+  const t=await api(`/api/sites/${SITE_ID}/teach`), st=LLM.getSettings(), local=st.provider==="local", model=(LLM.LOCAL_MODELS||[]).find(m=>m.id===(st.models?.local||LLM.PROVIDERS.local.defaultModel));
+  const good=(t.ratings||[]).filter(r=>r.good).length, bad=(t.ratings||[]).filter(r=>!r.good).length, mem=navigator.deviceMemory||0;
+  const rec=mem&&mem<8?"Qwen3.5-2B-q4f16_1-MLC":"Qwen3.5-4B-q4f16_1-MLC", recM=(LLM.LOCAL_MODELS||[]).find(m=>m.id===rec);
+  box.innerHTML=`
+  ${local?`<div class="panel"><h2>The built-in AI's model</h2><p class="lead">Running: <b>${esc(model?.name||st.models?.local||"")}</b>. ${model&&/^Qwen3\.5/.test(model.id)?`<span class="pass">This is the newest generation.</span>`:`The newer <b>${esc(recM?.name||"")}</b> writes clearly better (${recM?.gb} GB download, once).`}</p>
+    ${model&&/^Qwen3\.5/.test(model.id)?"":`<button class="btn" id="te-model">Switch to ${esc(recM?.name||"")}</button> <span class="status" id="te-mst"></span>`}
+    <p class="status" style="margin:8px 0 0">For the best quality on computers with 16 GB of memory or more, choose Qwen3.5 9B in Settings → AI.</p></div>`:""}
+  <div class="panel"><h2>Your best pages</h2><p class="lead">Choose up to 3 pages whose writing you like. The AI gets a short sample of each in every section it writes, and copies the tone and structure, never the facts.</p>
+    ${(t.examples||[]).length?`<div style="margin-bottom:10px">${t.examples.map((e,i)=>`<details style="margin:0 0 6px"><summary><b>${esc(e.title)}</b> <span class="status">· ${fmtN((e.text.match(/\S+/g)||[]).length)} words</span></summary><textarea data-te-ex="${i}" rows="5" style="width:100%;margin-top:6px">${esc(e.text)}</textarea></details>`).join("")}<button class="btn ghost small" id="te-exsave">Save edited samples</button> <button class="btn ghost small" id="te-exclear">Remove all</button></div>`:""}
+    <div class="row" style="gap:8px"><input id="te-q" placeholder="Search your pages, e.g. blog, guide" style="flex:1;min-width:200px" aria-label="Search your pages"><button class="btn" id="te-exgo">Learn from the ticked pages</button></div>
+    <div id="te-list" style="max-height:260px;overflow:auto;margin-top:8px"></div><span class="status" id="te-exst" role="status"></span></div>
+  <div class="panel" id="te-rank"><h2>Learn from what ranks on Google</h2><p class="lead">Pages that win on Google are the best examples of what works. Once your written pages have been live for 30 days, this shows how each one does, and can make the winners the AI's writing examples.</p>
+    <div id="te-rank-out"><p class="status spin">Checking your Google data…</p></div>
+    <div class="row" style="margin-top:10px"><button class="btn ghost small" id="te-winners">Use my best-ranking pages as examples</button><span class="status" id="te-wst" role="status"></span></div></div>
+  <div class="panel"><h2>What it has learned <span class="pill">${(t.rules||[]).length} rule${(t.rules||[]).length===1?"":"s"}</span></h2>
+    <p class="lead">Rules from your edits (when you approve a page, it compares its draft with your final version) and from your 👎 feedback. Every AI follows them. Edit or remove anything.</p>
+    ${(t.rules||[]).length?`<ul class="clean" style="margin:0 0 10px;padding:0;list-style:none">${t.rules.map((r,i)=>`<li class="row" style="gap:8px;padding:6px 0;border-bottom:1px solid var(--soft-line);flex-wrap:nowrap"><input data-te-rule="${i}" value="${esc(r.rule)}" style="flex:1;min-width:0" aria-label="Rule ${i+1}"><span class="status" style="flex:0 0 210px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(String(r.from||""))}${r.count>1?` (seen ${r.count} times)`:""}">${esc(String(r.from||""))}${r.count>1?` · seen ${r.count}×`:""}</span><button class="btn ghost small" data-te-del="${i}" aria-label="Remove rule">Remove</button></li>`).join("")}</ul><button class="btn ghost small" id="te-rsave">Save changes</button>`:`<p class="status">Nothing yet. Approve pages you've edited, rate drafts, or add a rule yourself.</p>`}
+    <div class="row" style="gap:8px;margin-top:10px"><input id="te-add" placeholder="Add a rule, e.g. Always mention that Trupeer has a free plan" style="flex:1;min-width:220px" aria-label="New rule"><button class="btn small" id="te-addgo">Add</button></div>
+    <div class="row" style="gap:8px;margin-top:10px"><button class="btn ghost small" id="te-learn">Learn from pages I've already approved</button><span class="status" id="te-lst" role="status"></span></div></div>
+  <div class="panel"><h2>Your ratings</h2><p class="status" style="margin:0">${good+bad?`👍 ${good} good · 👎 ${bad} needed work. Rate drafts in My pages: each 👎 reason becomes a rule.`:"No ratings yet. Rate drafts in My pages (👍 / 👎): each 👎 reason becomes a rule."}</p></div>`;
+  const mb=$("#te-model"); if(mb) mb.onclick=()=>{ LLM.saveSettings({...st,models:{...(st.models||{}),local:rec}}); $("#te-mst").textContent=`Saved. It downloads (${recM?.gb} GB) the next time the AI writes, or start it now in Settings → AI.`; updatePill(); };
+  // how written pages do on Google
+  api(`/api/sites/${SITE_ID}/written-performance`).then(wp=>{ const o=$("#te-rank-out"); if(!o) return; const V={winning:"pass","struggling":"fail"};
+    o.innerHTML=!wp.source?emptyBox("No Google data yet","Connect Search Console or upload an export, and this shows how each page you wrote does.","gsc","Import & connect")
+      :!wp.pages.length?`<p class="status">No written pages are live yet. When you publish one (or add its address in My pages), it appears here; after 30 days you'll see how it does. Meanwhile, the button uses your site's best-ranking pages (from ${esc(wp.source)}).</p>`
+      :`<p class="status" style="margin:0 0 6px">From ${esc(wp.source)}.</p><div class="tw"><table><tr><th>Page</th><th>Live for</th><th>Clicks</th><th>Position</th><th>How it's doing</th></tr>${wp.pages.map(x=>`<tr><td><button class="linkbtn" data-wpopen="${x.id}">${esc(x.title)}</button></td><td>${x.days} days</td><td>${x.clicks!=null?fmtN(x.clicks):"–"}</td><td>${x.position||"–"}</td><td class="${V[x.verdict]||""}">${esc(x.verdict)}</td></tr>`).join("")}</table></div>`;
+    o.querySelectorAll("[data-wpopen]").forEach(b=>b.onclick=()=>openItem(+b.dataset.wpopen)); }).catch(e=>{ const o=$("#te-rank-out"); if(o) o.innerHTML=`<p class="status">${esc(e.message)}</p>`; });
+  $("#te-winners").onclick=()=>busy($("#te-winners"),$("#te-wst"),"Reading your best pages…",async()=>{ const r=await api(`/api/sites/${SITE_ID}/teach/winners`,{method:"POST",body:"{}",onProgress:m=>{$("#te-wst").dataset.progress="1";$("#te-wst").textContent=m;}});
+    await renderTeach(); toast(`${r.examples} example${r.examples>1?"s":""} saved from ${r.from_written?"your written pages that win on Google":"your site's best-ranking pages"}. The AI copies their style from now on.`); });
+  // page list for choosing examples
+  const pages=(await api(`/api/sites/${SITE_ID}/pages`)).filter(p=>!p.status||p.status<400), picked=new Set((t.examples||[]).map(e=>e.url));
+  const drawList=()=>{ const q=($("#te-q").value||"").toLowerCase(), list=pages.filter(p=>!q||(p.url+" "+(p.title||"")).toLowerCase().includes(q)).slice(0,80);
+    $("#te-list").innerHTML=list.map(p=>`<label class="check" style="margin:0;display:flex;gap:8px;padding:4px 0"><input type="checkbox" data-te-p="${esc(p.url)}" ${picked.has(p.url)?"checked":""}> <span>${esc(p.title||p.url)} <span class="status">${esc(p.url.replace(/^https?:\/\/[^/]+/,"")||"/")}</span></span></label>`).join("")||'<p class="status">No pages match.</p>';
+    $("#te-list").querySelectorAll("[data-te-p]").forEach(c=>c.onchange=()=>{ if(c.checked){ if(picked.size>=3){ c.checked=false; $("#te-exst").textContent="Three pages at most."; return; } picked.add(c.dataset.teP); } else picked.delete(c.dataset.teP); }); };
+  $("#te-q").oninput=drawList; drawList();
+  $("#te-exgo").onclick=()=>{ if(!picked.size){ $("#te-exst").textContent="Tick 1 to 3 pages first."; return; } busy($("#te-exgo"),$("#te-exst"),"Reading your pages…",async()=>{ await api(`/api/sites/${SITE_ID}/teach/examples`,{method:"POST",body:JSON.stringify({urls:[...picked]}),onProgress:x=>{ $("#te-exst").textContent=x; }}); await renderTeach(); toast("Learned from your pages: every AI now gets samples of your writing."); }); };
+  const exs=$("#te-exsave"); if(exs) exs.onclick=async()=>{ const ex=t.examples.map((e,i)=>({...e,text:$(`[data-te-ex="${i}"]`).value})); await api(`/api/sites/${SITE_ID}/teach`,{method:"POST",body:JSON.stringify({examples:ex})}); toast("Samples saved."); };
+  const exc=$("#te-exclear"); if(exc) exc.onclick=async()=>{ await api(`/api/sites/${SITE_ID}/teach`,{method:"POST",body:JSON.stringify({examples:[]})}); renderTeach(); };
+  const rulesNow=()=>t.rules.map((r,i)=>({...r,rule:($(`[data-te-rule="${i}"]`)?.value??r.rule)}));
+  const rs=$("#te-rsave"); if(rs) rs.onclick=async()=>{ await api(`/api/sites/${SITE_ID}/teach`,{method:"POST",body:JSON.stringify({rules:rulesNow()})}); toast("Rules saved."); renderTeach(); };
+  box.querySelectorAll("[data-te-del]").forEach(b=>b.onclick=async()=>{ const r=rulesNow(); r.splice(+b.dataset.teDel,1); await api(`/api/sites/${SITE_ID}/teach`,{method:"POST",body:JSON.stringify({rules:r})}); renderTeach(); });
+  $("#te-addgo").onclick=async()=>{ const v=$("#te-add").value.trim(); if(v.length<8) return; await api(`/api/sites/${SITE_ID}/teach`,{method:"POST",body:JSON.stringify({addRule:v})}); renderTeach(); };
+  $("#te-learn").onclick=()=>busy($("#te-learn"),$("#te-lst"),"Learning…",async()=>{ const r=await api(`/api/sites/${SITE_ID}/teach/learn`,{method:"POST",body:"{}",onProgress:x=>{ $("#te-lst").textContent=x; }}); await renderTeach(); toast(r.pages?`Learned from ${r.pages} approved page${r.pages===1?"":"s"}.`:"No new edited, approved pages to learn from."); });
+}

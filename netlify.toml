@@ -1,15 +1,36 @@
 [build]
-  publish = "public"
-  # no build step needed: the app is plain HTML + JavaScript
+  # the app's JavaScript is bundled and minified into dist/ (build.mjs) so it loads faster; public/ is the source
+  command = "npm run build"
+  publish = "dist"
 
 [build.environment]
   # Framer publishing uses the official framer-api package, which needs Node 22 for functions
   AWS_LAMBDA_JS_RUNTIME = "nodejs22.x"
   NODE_VERSION = "22"
+  # the automated tests' browser is only needed on GitHub, not when Netlify deploys
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
 
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
+
+# the dashboard lives at /app (app.html); the front page is the public landing page
+[[redirects]]
+  from = "/app/"
+  to = "/app"
+  status = 301
+  force = true
+
+[[redirects]]
+  from = "/app"
+  to = "/app.html"
+  status = 200
+
+# third-party libraries never change between deploys: browsers keep them for a week instead of asking every time
+[[headers]]
+  for = "/vendor/*"
+  [headers.values]
+    Cache-Control = "public, max-age=604800"
 
 [[headers]]
   for = "/*"

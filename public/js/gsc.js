@@ -35,6 +35,7 @@ export function parseCsv(text) {
 export async function parseFile(file) {
   const buf = new Uint8Array(await file.arrayBuffer()), files = [], rows = [];
   if (/\.zip$/i.test(file.name) || (buf[0] === 0x50 && buf[1] === 0x4b)) {
+    if (!window.JSZip) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "vendor/jszip.min.js"; sc.onload = res; sc.onerror = () => rej(new Error("Couldn't load the zip reader. Check your connection and try again.")); document.head.append(sc); });   // loaded only when a zip is opened
     const zip = await window.JSZip.loadAsync(buf);
     for (const name of Object.keys(zip.files)) if (/\.csv$/i.test(name)) {
       const r = parseCsv(await zip.files[name].async("string")); if (r.length) { files.push(name); rows.push(...r); }

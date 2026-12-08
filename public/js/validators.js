@@ -1,5 +1,6 @@
 // validators.js - deterministic checks of every generated page (no AI)
 import { SEO, FILLER_PHRASES, PLACEHOLDER_RE } from "./rules.js";
+import { analyse as specificity } from "./specific.js";
 import { wordList, countWords, sentences, detectLang, isCJK, FILLERS, readabilityLimit } from "./lang.js";
 const words = s => wordList(s);   // counts Japanese/Chinese by characters (about two per word)
 const host = u => { try { return new URL(u).host.replace(/^www\./, ""); } catch { return ""; } };
@@ -109,6 +110,31 @@ export function check(payload, keyword, pageType, validUrls, author = "", opts =
     const lowB = body.toLowerCase(), found = opts.localTerms.filter(t => lowB.includes(t.toLowerCase()));
     add("local_details", "Uses the real local details you provided", found.length >= Math.min(2, opts.localTerms.length), `${found.length} of ${opts.localTerms.length} local details used`);
   }
+  // covers what the top pages cover (from the live research or the keyword check): a warning, since some topics may not fit this page
+  if (Array.isArray(opts.mustCover) && opts.mustCover.length >= 3) {
+    const STOP = new Set("the and for with your you how what why when where which from into this that are can use using our their about step get make more best".split(" "));
+    const low = body.toLowerCase(), words = t => (String(t).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []).filter(x => !STOP.has(x) && !/^step$|^\d+$/.test(x));
+    const missing = opts.mustCover.filter(t => { const w = words(t); return w.length && w.filter(x => low.includes(x)).length / w.length < 0.6; });
+    const got = opts.mustCover.length - missing.length;
+    add("coverage", "Covers what top pages cover", got / opts.mustCover.length >= 0.7, `${got} of ${opts.mustCover.length} topics covered${missing.length ? `; missing: ${missing.slice(0, 4).join("; ")}` : ""}`, "warn");
+  }
+  // up to date: an old year in the title or headings ("Best tools in 2024"), or "as of 2023" / "the latest … 2022" in the text
+  { const y = opts.year || new Date().getFullYear(), heads = [payload.title_tag || "", payload.h1 || "", ...((body.match(/^#{1,3} .*$/gm)) || [])].join(" \n ");
+    const oldHead = [...heads.matchAll(/\b(20\d{2})\b/g)].map(m => +m[1]).filter(v => v < y && v > 1990);
+    const oldText = [...body.matchAll(/\b(as of|updated (?:in |for )?|latest|currently|current|this year|right now|today)\b[^.\n]{0,40}?\b(20\d{2})\b/gi)].filter(m => +m[2] <= y - 1).map(m => m[0].trim());
+    add("freshness", "Up to date (no outdated years)", !oldHead.length && !oldText.length,
+      oldHead.length ? `The title or a heading says ${[...new Set(oldHead)].join(", ")}: use ${y}, or remove the year` : oldText.length ? `Check: “${oldText.slice(0, 2).join("”, “")}”` : "", "warn"); }
+  // your rules (Teach the AI): phrases you've banned, and any banned word still left (word swaps are applied before this check)
+  if (opts.rules && (opts.rules.phrases?.length || opts.rules.swaps?.length)) {
+    const all = `${payload.title_tag || ""}\n${payload.meta_description || ""}\n${body}`.toLowerCase(), hits = [];
+    for (const ph of opts.rules.phrases || []) if (all.includes(ph.toLowerCase())) hits.push(`“${ph}…”`);
+    for (const sw of opts.rules.swaps || []) if (new RegExp(`(?<![\\p{L}\\p{N}])${sw.from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu").test(all)) hits.push(`“${sw.from}” (say “${sw.to}”)`);
+    add("your_rules", "Follows your rules", !hits.length, hits.length ? `Uses ${hits.slice(0, 4).join(", ")}` : "", "warn");
+  }
+  // specific, concrete writing: each section needs real detail, not sentences that would fit any topic
+  if (lang === "en") { const sp = specificity(body, { keyword }), weak = sp.sections.filter(x => x.score < 55);
+    add("specific", "Specific, concrete writing", sp.score >= 65 && !weak.length,
+      `${sp.score}/100${weak.length ? `; vague sections: ${weak.slice(0, 3).map(x => `“${x.heading === "__intro__" ? "introduction" : x.heading}” (${x.score})`).join(", ")}` : ""}${sp.vagueCount ? `; ${sp.vagueCount} vague sentence${sp.vagueCount > 1 ? "s" : ""}` : ""}`, "warn"); }
   add("author", "Named author", !!author.trim(), author.trim() ? author : "Add the author's name and role");
   const fails = checks.filter(c => c.status === "fail").length, warns = checks.filter(c => c.status === "warn").length;
   return { checks, fails, warns, seo_score: Math.round(100 * (checks.length - fails - 0.5 * warns) / checks.length), word_count: wc,

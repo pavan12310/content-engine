@@ -38,7 +38,7 @@ async function one(url, host, deadline) {
     if (bare(new URL(cur).hostname) !== host) return { url, status: 301, final: cur, offsite: true, ms: Date.now() - t0 };
     const ctrl = new AbortController(), t = setTimeout(() => ctrl.abort(), Math.max(1000, Math.min(6000, deadline - Date.now())));
     try {
-      const r = await fetch(cur, { redirect: "manual", signal: ctrl.signal, headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml" } });
+      const r = await fetch(cur, { redirect: "manual", signal: ctrl.signal, headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5", "accept-language": "en-US,en;q=0.9" } });
       if (r.status >= 300 && r.status < 400 && r.headers.get("location") && hops < 5) { hops++; cur = new URL(r.headers.get("location"), cur).href; try { await r.body?.cancel(); } catch { } continue; }
       const out = { url, status: r.status, ms: Date.now() - t0, ...(cur !== url ? { final: cur, hops } : {}), noindex_header: /noindex/i.test(r.headers.get("x-robots-tag") || "") };
       const type = r.headers.get("content-type") || ""; if (r.status >= 400 || !/html/i.test(type)) { try { await r.body?.cancel(); } catch { } return { ...out, type: type.split(";")[0] }; }

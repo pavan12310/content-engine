@@ -2,9 +2,13 @@
 import { BUSINESS_TYPES, SEO, INTENTS, SCORECARD, PAGE_TYPES, STRUCTURES, SATISFACTION_FACTORS, SOURCE_TIERS, SPAM_RISK_CHECKS, URL_ACTIONS } from "./rules.js";
 const J = x => JSON.stringify(x);
 // the business's own knowledge (facts, case studies, product details) retrieved for this step
-export const kbLine = site => kbOnly(site) + srcLine(site);
+// specificity: the habit that most separates expert writing from generic AI text
+export const SPECIFIC_RULE = "Be specific: every section needs at least one concrete element (a number the publisher or a source gave you, a named tool, menu, setting or place, a short worked example, or numbered steps). " +
+  "Replace vague words (various, numerous, seamless, robust, leverage, unlock, streamline, enhance, crucial, essential, valuable insights, best practices) with the actual detail they stand for. " +
+  "Don't talk about the page (\"in this section\", \"we will explore\", \"let's dive in\"); just say the thing. Say when and how much instead of hedging with \"can\", \"may\" or \"often\".";
+export const kbLine = site => (site?.teachText || "") + kbOnly(site) + srcLine(site);   // teachText: the publisher's examples and learned rules (teach.js)
 // sources the app read for this page (numbered passages): use their facts and cite them
-export const srcLine = site => site?.research ? `\nSOURCES YOU HAVE READ (passages from web pages and Wikipedia, numbered by source):\n"""\n${String(site.research).slice(0, 9000)}\n"""\nUse facts from these sources where they help the reader, and put the source number in square brackets right after the sentence that uses it, like this: [2]. Only cite numbers listed above. Rewrite in your own words; never copy sentences. Prefer the publisher's own knowledge when the two differ. If the sources don't cover something, use a placeholder as usual.\n` : "";
+export const srcLine = site => site?.research ? `\nSOURCES YOU HAVE READ (passages from web pages and Wikipedia, numbered by source):\n"""\n${String(site.research).slice(0, 9000)}\n"""\nUse facts from these sources where they help the reader, and put the source number in square brackets right after the sentence that uses it, like this: [2]. Only cite numbers listed above. Rewrite in your own words; never copy sentences. Prefer the publisher's own knowledge when the two differ. Each source's date is listed above: prefer the newest information, mention the year for anything that changes over time (prices, features, statistics), and when sources disagree, follow the more recent one. If the sources don't cover something, use a placeholder as usual.\n` : "";
 const kbOnly = site => site?.knowledge ? `\nTHE PUBLISHER'S OWN KNOWLEDGE (real facts, examples and proof from the business. Use them wherever relevant instead of placeholders, keep numbers exactly as given, never contradict them, and never invent beyond them):\n"""\n${String(site.knowledge).slice(0, 12000)}\n"""\n` : "";
 export const typeLine = site => BUSINESS_TYPES[site?.business_type] && BUSINESS_TYPES[site.business_type].guidance ? `\nTYPE OF WEBSITE: ${BUSINESS_TYPES[site.business_type].label}. ${BUSINESS_TYPES[site.business_type].guidance}\n` : "";
 export const langLine = lang => lang && lang.name && !/^english/i.test(lang.name) ? `\nLANGUAGE: write everything (headings, text, title tag, meta description, FAQs) in ${lang.name}. Keep the keyword as given.\n` : "";
@@ -90,7 +94,7 @@ Return JSON:
  "question_map":{"primary":"","supporting":["4-6"],"decision":["2-4"],"action":["2-4"]},
  "next_questions":[{"question":"","own_page":false}],"trust_needs":["what would make them trust the answer"]}`;
 
-export const brief = (site, pages, keyword, intent, pageType, audience, notes, matches, sat, structure, serp = null, lang = null) => `${siteContext(site, pages, 30000)}
+export const brief = (site, pages, keyword, intent, pageType, audience, notes, matches, sat, structure, serp = null, lang = null) => `${siteContext(site, pages, 30000)}${site?.teachText || ""}
 
 CREATE A BRIEF for one page.
 Primary keyword: "${keyword}"
@@ -102,7 +106,7 @@ Related existing pages (must NOT be duplicated; differentiate and link): ${J(mat
 ${sat ? `SEARCHER MODEL (the page must satisfy this completely): ${J(sat)}` : `FIRST model the searcher: the real problem behind "${keyword}", their goal, what a genuinely helpful answer contains, and what they should be able to DO after reading. Then plan the page so it satisfies that completely.`}${langLine(lang)}
 REQUIRED STRUCTURE for this intent (${structure}): ${J(STRUCTURES[structure] || [])}
 Build the outline from the required structure, and make sure every question in the question map is answered somewhere.
-${serp && serp.searched ? `WHAT CURRENTLY RANKS for this search (from web research): dominant format: ${serp.dominant_format || ""}; topics most top pages cover: ${JSON.stringify((serp.must_cover || []).map(x => x.topic))}; questions searchers ask: ${JSON.stringify(serp.questions || [])}; gaps the top results miss (win here): ${JSON.stringify(serp.gaps || [])}; recommended angle: ${serp.recommended_angle || ""}.
+${serp && serp.searched ? `WHAT CURRENTLY RANKS for this search (from web research): dominant format: ${serp.dominant_format || ""}; topics most top pages cover: ${JSON.stringify((serp.must_cover || []).map(x => x.topic))}; questions searchers ask (answer these; Google's "People also ask" come first): ${JSON.stringify(serp.questions || [])};${(serp.related_searches || []).length ? ` related Google searches (cover the ones that fit this page): ${JSON.stringify(serp.related_searches)};` : ""} gaps the top results miss (win here): ${JSON.stringify(serp.gaps || [])}; recommended angle: ${serp.recommended_angle || ""}.
 Cover the topics searchers expect, answer the questions, and make the gaps this page's information gain. Do not copy any ranking page.` : ""}
 
 Return JSON:
@@ -141,7 +145,7 @@ SEO REQUIREMENTS:
 - Every factual claim either links to a source, comes from the publisher's notes, or carries [SOURCE NEEDED: ...].
 - Put placeholders like [ADD SCREENSHOT: ...], [ADD DATA: ...], [SOURCE NEEDED: ...], [EXPERT QUOTE: ...] where first-hand proof belongs. Never invent numbers, quotes or customers. Use the publisher's notes wherever they fit, so fewer placeholders are needed; keep placeholders to the places that truly need proof (usually 3-8).
 
-BEFORE YOU ANSWER, CHECK: every H2 is specific to this topic (no generic "Introduction", "Conclusion" or "Final thoughts"); no paragraph or sentence is repeated; sentences average under 22 words; each section says something the others don't; the opening answers the main question in plain words.
+BEFORE YOU ANSWER, CHECK: every H2 is specific to this topic (no generic "Introduction", "Conclusion" or "Final thoughts"); no paragraph or sentence is repeated; sentences average under 22 words; each section says something the others don't; the opening answers the main question in plain words; each section has at least one concrete example, number, name or step list.\n${SPECIFIC_RULE}
 
 Return JSON:
 {"title_tag":"","meta_description":"","slug":"","h1":"","direct_answer":"","body_markdown":"full page in markdown",
@@ -406,7 +410,7 @@ ${styleText(style)}${kbLine(site)}${langLine(lang)}
 PROBLEMS TO FIX (fix every one):
 - ${issues.join("\n- ")}
 
-Rules: change ONLY what's needed to fix the problems. Leave good sections untouched (do not return them).
+Rules: change ONLY what's needed to fix the problems. Leave good sections untouched (do not return them). ${SPECIFIC_RULE}
 Return each changed section in full, starting with its exact "## " heading line. Use heading "__intro__" for the text between the H1 and the first H2.
 To ADD a missing section, return it with a new "## " heading; it will be inserted before the FAQ section.
 Only link to these URLs: ${J(validUrls.slice(0, 150))}. Keep existing placeholders unless you have the real content. Never invent statistics, quotes or customers.
@@ -419,6 +423,28 @@ ${md.slice(0, 60000)}
 Return JSON: {"sections":[{"heading":"exact existing heading, __intro__, or a new heading","markdown":"the full section"}],
 "title_tag":"only if it must change, else empty","meta_description":"only if it must change, else empty",
 "faqs":[{"q":"","a":""}] (only if the FAQ section changed, else empty list),"summary":"one line: what you changed"}`;
+
+// ---- Final editor pass: rewrite the vaguest sections with concrete detail ----
+export const editSections = (site, keyword, intent, md, notes, validUrls, style, lang) => `You are the senior editor of ${site.name || site.url}. The page below passed its checks, but some sections are vague.
+Rewrite ONLY the sections listed, the way an expert who has done this many times would write them.
+Keyword: "${keyword}" | Search intent: ${intent}
+${styleText(style)}${kbLine(site)}${langLine(lang)}
+SECTIONS TO EDIT, AND WHAT'S WRONG WITH EACH:
+${notes.map(n => `- "${n.heading}": ${n.notes}`).join("\n")}
+
+How to edit:
+- Replace each vague sentence with the specific thing it stands for: the actual step, setting, number, name, time or example. If the real detail isn't in the publisher's notes or the sources, write a placeholder such as [ADD EXAMPLE: ...] or [ADD DATA: ...] instead of inventing it.
+- Add one short worked example (a realistic situation, what the reader does, what happens) where the section has none.
+- Cut sentences that only talk about the page or repeat the heading. Keep the same heading line, all links, all citations like [2], and all existing placeholders.
+- Keep the length within 20% of the original. Short paragraphs. Never invent statistics, quotes, prices or customers.
+${SPECIFIC_RULE}
+
+THE PAGE:
+"""
+${md.slice(0, 60000)}
+"""
+
+Return JSON: {"sections":[{"heading":"exact existing heading (or __intro__)","markdown":"the full edited section, starting with its ## heading"}],"title_tag":"","meta_description":"","faqs":[],"summary":"one line: what you made more specific"}`;
 
 // ---------------- section-by-section writing (free models, or by choice) ----------------
 const outlineText = outline => outline.map((o, i) => `${i + 1}. ${o.h2}`).join("\n");
@@ -443,16 +469,35 @@ ${outlineText(brief.outline || [])}
 
 YOUR SECTION (#${idx + 1}): "## ${sec.h2}"
 What it must cover: ${sec.notes || "the heading's topic, specifically and practically"}${(sec.h3 || []).length ? `\nSub-points to cover (use "### " headings): ${sec.h3.join("; ")}` : ""}
-${prevTail ? `The previous section ended with: "${prevTail}"\nContinue naturally; don't repeat it.\n` : ""}Target length: about ${words} words.
+${prevTail ? `The previous section ended with: "${prevTail}"\nContinue naturally; don't repeat it.\n` : ""}${site.exemplar ? `HOW GOOD WRITING LOOKS (an example about a different topic: copy its shape, concrete steps, numbers and example, never its content):\n"""\n${STYLE_EXAMPLE}\n"""\n` : ""}${site.covered ? `Already covered earlier in the page (don't repeat these points; build on them): ${site.covered}\n` : ""}Target length: about ${words} words.
 ${notes ? `Facts and proof from the publisher you can use (use them where they fit): ${notes}\n` : ""}${links.length ? `Link to these pages where it helps the reader, as markdown links with descriptive words (use the exact URLs): ${links.map(l => `[${l.anchor}](${l.url})`).join(", ")}\n` : ""}${styleText(style)}${langLine(lang)}
 ${typeLine(site)}${kbLine(site)}${fix ? `PROBLEMS TO FIX IN THE CURRENT VERSION: ${fix}\n\nCURRENT VERSION:\n"""\n${current.slice(0, 9000)}\n"""\n` : ""}Rules:
 - Start with exactly this line: ## ${sec.h2}
 - Short paragraphs (2-4 sentences). Use a numbered list for steps and a table only if it genuinely helps.
 - Be specific and practical: concrete steps, examples, numbers the publisher gave you. No filler, no generic advice that fits any topic.
+- ${SPECIFIC_RULE}
 - Never invent statistics, quotes, prices or customers. Where proof belongs, write a placeholder: [ADD DATA: ...], [SOURCE NEEDED: ...], [ADD SCREENSHOT: ...], [ADD EXAMPLE: ...]. Use at most 2 placeholders.
 - Don't write an introduction to the whole page, a conclusion, or an FAQ; other sections cover those.
 Write the section now, in Markdown only.`;
 
+// a short model of the writing wanted, on an unrelated topic so small models copy its shape (concrete steps, numbers, an example), not its content
+export const STYLE_EXAMPLE = `## Season the pan before first use
+
+Wash the pan once with warm water and dry it on the hob for 2 minutes, so no water is left in the pores. Rub in half a teaspoon of flaxseed oil with a paper towel, then wipe off almost all of it: too much oil turns sticky.
+
+1. Heat the oven to 230 °C.
+2. Bake the pan upside down for 1 hour.
+3. Let it cool in the oven.
+
+For example, a pan treated this way three times fries an egg without sticking. If the surface feels tacky, the layer was too thick: repeat with less oil.`;
+export const sharpenSentence = (site, keyword, heading, paragraph, sentence, facts, lang) => `You are editing one sentence of a web page about "${keyword}" for ${site.name || site.url}.
+Section: "${heading}"
+The paragraph it is in: """${paragraph.slice(0, 900)}"""
+${facts ? `Facts you may use (keep their [n] citation if you use one):\n${facts}\n` : ""}${langLine(lang)}
+THE SENTENCE: """${sentence}"""
+It is vague: it would fit any topic. Rewrite ONLY this sentence so it says something specific: the actual step, setting, name, number from the facts above, or a short example.
+Never invent numbers, prices, studies or customers. If nothing specific can be said, reply with exactly: CUT
+Reply with the new sentence only, no quotes, no explanation.`;
 export const faqSection = (site, keyword, questions, brief, style, lang) => `Write the FAQ section of a web page about "${keyword}" for ${site.name || site.url}${site.product ? ` (${site.product})` : ""}.
 Answer these questions searchers ask:
 ${questions.map(q => "- " + q).join("\n")}
@@ -694,3 +739,30 @@ ${String(md).slice(0, 40000)}
 """
 Rules: change only what the instruction asks for and keep everything else word for word, so the changes are easy to review. Keep the Markdown structure, links and citations like [[2]](url). Never invent statistics, quotes, prices or customers; use placeholders like [ADD DATA: ...] instead. Keep the same language.
 Reply with ONLY the full updated page in Markdown, nothing else.`;
+
+// live web research through the AI's own web search (Claude, ChatGPT, Gemini with Google Search)
+export const findSources = (keyword, lang = "en", year = new Date().getFullYear()) => `Search the web now for the most useful, up-to-date pages about: "${keyword}" (searchers' language: ${lang}). This is research for writing a new web page, so find what ranks well on Google today and what is most trustworthy.
+Prefer: official documentation and product pages, original studies and data, reputable publications, and the best current guides. Prefer pages published or updated in ${year - 1} or ${year}. Avoid forums, thin listicles, pages behind logins, and AI-generated content farms.
+Reply with JSON only: {"sources":[{"url":"https://...","title":"...","why":"one short reason"}]} with 6 to 8 sources. Only include full page addresses you actually found in the search results; never make one up.`;
+
+// three title + description options for Google's results page
+export const titleOptions = (site, keyword, intent, cur, opening, year = new Date().getFullYear()) => `Write 3 different options for the title tag and meta description of a web page for ${site.name || site.url}. Main keyword: "${keyword}" (search intent: ${intent || "informational"}).
+Current title: "${cur.title_tag || ""}"
+Current description: "${cur.meta_description || ""}"
+The page's H1: "${cur.h1 || ""}"
+How the page starts: "${String(opening || "").slice(0, 600)}"
+Rules: each title at most 60 characters, with the keyword (or a close variant) near the start, and a specific benefit or detail; no clickbait, no ALL CAPS, no emoji; add the year (${year}) only if the topic changes over time. Each description 140 to 155 characters, using the keyword naturally and saying exactly what the reader gets. Make the 3 options genuinely different angles (for example: direct answer, specific number or outcome, who it's for). Same language as the page.
+Reply with JSON only: {"options":[{"title":"...","description":"...","angle":"two or three words"}]}`;
+
+// rules from how a draft was changed before approval (the AI's view, alongside the simple comparisons in teach.js)
+export const learnRules = (draft, final) => `An editor changed an AI-written web page before approving it. Work out what the editor wants in general, so the next pages need fewer changes.
+AI DRAFT (excerpt):
+"""
+${String(draft).slice(0, 3500)}
+"""
+APPROVED VERSION (excerpt):
+"""
+${String(final).slice(0, 3500)}
+"""
+Write up to 4 short, general writing rules (each under 20 words) that explain the editor's changes, such as tone, length, structure, word choice or what to leave out. Only include rules clearly shown by the changes; skip changes that are just about this page's facts.
+Reply with JSON only: {"rules":["..."]}`;

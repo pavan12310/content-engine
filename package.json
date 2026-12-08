@@ -5,7 +5,10 @@
   "description": "SEO content planning, writing and measurement that follows Google's rules. Bring your own Claude, ChatGPT or Gemini API key.",
   "type": "module",
   "scripts": {
-    "preview": "node tests/dev-server.mjs 8888"
+    "build": "node build.mjs",
+    "preview": "node tests/dev-server.mjs 8888",
+    "preview:dist": "node build.mjs && SITE_ROOT=dist node tests/dev-server.mjs 8888",
+    "test": "node tests/smoke.mjs && node tests/dist-smoke.mjs"
   },
   "engines": {
     "node": ">=18"
@@ -13,5 +16,9 @@
   "dependencies": {
     "@netlify/blobs": "11.1.1",
     "framer-api": "5.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0",
+    "playwright": "^1.48.2"
   }
 }

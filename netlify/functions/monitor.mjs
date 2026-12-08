@@ -166,6 +166,15 @@ async function googleUpdates() {
   catch { UPDATES = []; }
   return UPDATES;
 }
+// the "this week" part of the email, from the team's synced data
+const PRI = { P0: 0, P1: 1, P2: 2, P3: 3 };
+export function weekSummary(contents, recs, today = new Date().toISOString().slice(0, 10), now = Date.now()) {
+  const t = c => c.payload?.title_tag || c.title || c.keyword || "Untitled", inWeek = d => { const x = Date.parse(d + "T00:00:00Z"), n = Date.parse(today + "T00:00:00Z"); return x >= n && x < n + WEEK; };
+  return { review: contents.filter(c => c.status === "ready_for_human_review").slice(0, 5).map(t), review_n: contents.filter(c => c.status === "ready_for_human_review").length,
+    written: contents.filter(c => c.created_at > now - WEEK).length, approved: contents.filter(c => (c.approved?.at || 0) > now - WEEK).length,
+    scheduled: contents.filter(c => c.publish_on && inWeek(c.publish_on)).map(c => ({ title: t(c), on: c.publish_on })).slice(0, 5),
+    todo: recs.filter(r => ["open", "in_progress"].includes(r.status)).sort((a, b) => (PRI[a.priority] ?? 9) - (PRI[b.priority] ?? 9)).slice(0, 5).map(r => ({ title: r.title, priority: r.priority || "", impact: r.impact || "" })) };
+}
 // one website
 async function checkSite(store, prefix, siteRow, deadline) {
   const id = siteRow.id, P = k => `${prefix}${k}:${id}`;
@@ -180,23 +189,39 @@ async function checkSite(store, prefix, siteRow, deadline) {
   const updates = (await googleUpdates()).filter(u => Date.parse(u.start) > prevAt - 864e5 || (u.ongoing && Date.parse(u.start) > Date.now() - 21 * 864e5));
   const snap = { at: Date.now(), by: "schedule", site: { name: siteRow.name || siteRow.url, url: siteRow.url }, pages: res, google, google_source, updates,
     pending_approval: (contents || []).filter(c => c.status === "ready_for_human_review").length,
-    overdue: (recs || []).filter(r => ["open", "in_progress"].includes(r.status) && r.due && r.due < today).length };
+    overdue: (recs || []).filter(r => ["open", "in_progress"].includes(r.status) && r.due && r.due < today).length,
+    // the Monday summary: what's waiting for review, what was written and approved, what's scheduled, and the top to-dos for the week
+    week: weekSummary(contents || [], recs || [], today) };
   snap.summary = MON.summarise(snap);
   await write(store, P("monitor"), [snap, ...(hist || [])].slice(0, 12));
   return snap;
 }
 // the email
+// the dashboard lives at /app (the site's front page is the public landing page)
+const appLink = () => { const b = (process.env.URL || process.env.APP_URL || "").replace(/\/+$/, ""); return b ? (/\/app$/.test(b) ? b : b + "/app") : ""; };
 const COLORS = { alert: "#b91c1c", watch: "#b45309", good: "#047857", info: "#6b7280", ok: "#047857" };
 const LABEL = { alert: "Needs attention", watch: "Keep an eye on", good: "Good news", info: "For information" };
+// this week: review queue, what was written and approved, what's scheduled, top to-dos
+function weekHtml(w) {
+  if (!w) return "";
+  const h = (t, body) => body ? `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:14px;margin:0 0 4px">${t}</div>${body}</div>` : "";
+  const ul = a => a.length ? `<ul style="margin:0;padding-left:18px">${a.map(x => `<li style="margin:3px 0">${x}</li>`).join("")}</ul>` : "";
+  return `<div style="background:#f8fafc;border-radius:8px;padding:10px 12px;margin:0 0 10px">
+    <div style="font-size:13px;color:#374151">This week: <b>${w.written}</b> page${w.written === 1 ? "" : "s"} written · <b>${w.approved}</b> approved · <b>${w.review_n}</b> waiting for review</div>
+    ${h("Ready for your review", ul(w.review.map(esc)))}
+    ${h("Scheduled to go out", ul(w.scheduled.map(x => `${esc(x.title)} <span style="color:#6b7280">(${esc(x.on)})</span>`)))}
+    ${h("Do this week", ul(w.todo.map(x => `${x.priority ? `<b>${esc(x.priority)}</b> ` : ""}${esc(x.title)}${x.impact ? ` <span style="color:#6b7280">(${esc(x.impact)})</span>` : ""}`)))}</div>`;
+}
 export function emailHtml(name, snaps, appUrl) {
   const order = { alert: 0, watch: 1, ok: 2 }, sorted = [...snaps].sort((a, b) => order[a.summary.level] - order[b.summary.level]);
   const site = s => `<div style="border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;margin:0 0 14px">
     <div style="font-weight:700;font-size:16px">${esc(s.site.name)} <span style="font-weight:600;font-size:12px;color:${COLORS[s.summary.level]};border:1px solid ${COLORS[s.summary.level]};border-radius:99px;padding:1px 8px;margin-left:6px">${esc(s.summary.headline)}</span></div>
     <div style="color:#6b7280;font-size:12px;margin:2px 0 8px">${esc(s.site.url)} · ${s.pages.checked} important pages checked${s.google && s.google.clicks_change != null ? ` · Google clicks ${s.google.clicks_change > 0 ? "+" : ""}${s.google.clicks_change}% (last 7 days)` : ""}</div>
+    ${weekHtml(s.week)}
     ${s.summary.items.length ? `<ul style="margin:0;padding-left:18px">${s.summary.items.slice(0, 10).map(i => `<li style="margin:4px 0"><b style="color:${COLORS[i.level]}">${LABEL[i.level] || i.level}:</b> ${esc(i.text)}${i.detail ? `<br><span style="color:#6b7280;font-size:13px">${esc(i.detail)}</span>` : ""}</li>`).join("")}</ul>` : `<p style="margin:0;color:#047857">Nothing important changed.</p>`}</div>`;
   return `<!doctype html><html><body style="margin:0;background:#f5f6f8;font:15px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#111827">
   <div style="max-width:640px;margin:0 auto;padding:24px 16px"><div style="background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:24px">
-  <div style="color:#6b7280;font-size:13px">Content Engine · weekly check</div><h1 style="font-size:21px;margin:4px 0 16px">${esc(name)}: what changed this week</h1>
+  <div style="color:#6b7280;font-size:13px">Content Engine · your weekly summary</div><h1 style="font-size:21px;margin:4px 0 16px">${esc(name)}: what changed, and what to do this week</h1>
   ${sorted.map(site).join("")}
   ${appUrl ? `<p style="margin:16px 0 0"><a href="${esc(appUrl)}" style="background:#0f766e;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:600;display:inline-block">Open Content Engine</a></p>` : ""}
   <p style="color:#9ca3af;font-size:12px;margin:18px 0 0">You get this because you're listed under Settings → Alerts. Change the list there to stop or add people.</p>
@@ -266,12 +291,12 @@ export async function runOnce({ now = Date.now(), force = false, onlyPrefix = nu
     if (!sendMail) email = { skipped: "email not requested" };
     else if (!settings.only_changes || needs) {
       const worst = done.some(s => s.summary.level === "alert") ? "Needs attention" : needs ? "A few things to check" : "All good";
-      email = await sendEmail(emails && emails.length ? emails : settings.emails || [], `${worst}: weekly check for ${wsName}`, emailHtml(wsName, done, process.env.URL || process.env.APP_URL || ""));
+      email = await sendEmail(emails && emails.length ? emails : settings.emails || [], `${worst}: weekly check for ${wsName}`, emailHtml(wsName, done, appLink()));
     }
     // chat alerts: the weekly summary, and urgent problems as their own alert
     let chat = null;
     try {
-      const app = process.env.URL || process.env.APP_URL || "", button = app.startsWith("https://") ? { text: "Open Content Engine", url: app } : null;
+      const app = appLink(), button = app.startsWith("https://") ? { text: "Open Content Engine", url: app } : null;
       const lines = done.flatMap(s => [`*${s.site.name}*: ${s.summary.headline}`, ...s.summary.items.filter(i => i.level === "alert" || i.level === "watch").slice(0, 4).map(i => i.text)]).slice(0, 12);
       const worstLevel = done.some(s => s.summary.level === "alert") ? "urgent" : done.some(s => s.summary.level === "watch") ? "watch" : "ok";
       chat = await NOTIFY.notify(prefix, "weekly", { title: `Weekly check for ${wsName}`, lines, level: worstLevel, button });

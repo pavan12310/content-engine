@@ -39,7 +39,7 @@ async function safeUrl(raw) {
 function rawGet(url, timeoutMs, maxBytes) {
   return new Promise((resolve, reject) => {
     const mod = url.startsWith("https:") ? https : http;
-    const req = mod.get(url, { headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml,text/plain;q=0.9,*/*;q=0.5" }, maxHeaderSize: 131072, timeout: timeoutMs }, res => {
+    const req = mod.get(url, { headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5", "accept-language": "en-US,en;q=0.9" }, maxHeaderSize: 131072, timeout: timeoutMs }, res => {
       const chunks = []; let size = 0, truncated = false;
       res.on("data", c => { if (truncated) return; size += c.length; if (size > maxBytes) { truncated = true; res.destroy(); } else chunks.push(c); });
       const done = () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), truncated });
@@ -72,7 +72,7 @@ export default async (req) => {
     let r;
     try {
       r = await fetch(target, { redirect: "manual", signal: ctrl.signal,
-        headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml,text/plain;q=0.9,*/*;q=0.5" } });
+        headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5", "accept-language": "en-US,en;q=0.9" } });
     } catch (e) {
       clearTimeout(timer);
       if (e?.cause?.code === "UND_ERR_HEADERS_OVERFLOW") {   // very large response headers: retry with the low-level client

@@ -1,7 +1,7 @@
 // services.js - the workflows. Google's rules are enforced here as guardrails and a release gate.
 import * as store from "./store.js";
 import * as P from "./prompts.js";
-import { ask, askText, getSettings, isFreeProvider, hybridReviewer, hybridSettings, startMeter, stopMeter, meterPeek, PROVIDERS } from "./llm.js";
+import { ask, askText, getSettings, saveSettings, isFreeProvider, hybridReviewer, hybridSettings, startMeter, stopMeter, meterPeek, PROVIDERS, localStatus, activeModel } from "./llm.js";
 import { crawl, readPage, readPageMarkdown } from "./crawler.js";
 import { pageIntent, findMatches, verdict, siteGroups, buildIndex, coverage, clusterKeywords, classify, tokens } from "./text.js";
 import { check } from "./validators.js";
@@ -29,6 +29,9 @@ import * as RS from "./research.js";
 import * as KD from "./kwdata.js";
 import * as BL from "./backlinks.js";
 import * as FC from "./fullcrawl.js";
+import * as TE from "./teach.js";
+import * as SP from "./specific.js";
+import { PRESETS, presetFor } from "./presets.js";
 import { LANGS, detectLang } from "./lang.js";
 import { BUSINESS_TYPES, FILLER_PHRASES, SEO, GOOGLE_UPDATES, GUARDRAILS, SCORECARD, MUST_PASS, INTENTS, PAGE_TYPES, HIGH_RISK_PAGE_TYPES, RELEASE_GATE, URL_ACTIONS, structureFor } from "./rules.js";
 
@@ -485,8 +488,8 @@ export function partialBody(t) {
 }
 async function writeBySections({ s, kbUsed = new Set(), p, keyword, intent, b, author, valid, style, lang, notes, page_type, job, save, progress, count, research = null, onDraft = null }) {
   // each part gets only its most relevant source passages (small models can read only so much at once)
-  const kf = research ? RS.keyFacts(research, keyword, isFreeProvider() ? 4 : 6) : "";
-  const srcFor = (q, words) => research ? [kf, RS.select(research, q, words).text].filter(Boolean).join("\n\n") : "";
+  // the facts with numbers that fit this part best (small models use a short list of facts better than long passages), then the passages
+  const srcFor = (q, words) => research ? [RS.keyFacts(research, q, isFreeProvider() ? 4 : 6), RS.select(research, q, words).text].filter(Boolean).join("\n\n") : "";
   // live writing: what's written so far, plus the part being written now
   const live = (cur = "") => onDraft && onDraft([st?.meta?.h1 ? `# ${st.meta.h1}` : "", st?.meta?.intro || "", ...Object.keys(st?.sections || {}).map(Number).sort((x, y) => x - y).map(k => st.sections[k]).filter(Boolean), cur, st?.faq || ""].filter(Boolean).join("\n\n"));
   const outline = normaliseOutline(b.outline); b.outline = outline;
@@ -496,8 +499,14 @@ async function writeBySections({ s, kbUsed = new Set(), p, keyword, intent, b, a
   if (!st.meta) {
     progress("Writing the title and introduction (2/4)…");
     const m = await ask("page_meta", P.pageMeta({ ...s, research: srcFor(`${keyword} ${b.h1 || ""}`, isFreeProvider() ? 280 : 450) }, keyword, intent, b, author, style, lang), { maxTokens: 900 }); count();
-    st.meta = { title_tag: String(m.title_tag || b.main_question || keyword).slice(0, 70), meta_description: String(m.meta_description || "").slice(0, 170),
-      slug: m.slug || keyword, h1: String(m.h1 || b.main_question || keyword).replace(/^#+\s*/, ""), intro: String(m.intro || b.direct_answer || "").replace(/^#+.*\n/gm, "").trim() };
+    let m2 = m; const ip = introProblems(String(m.intro || ""), keyword);
+    if (ip && isFreeProvider()) {   // the opening matters most (searchers and AI answers read it first): one more try with the problems named
+      progress("Improving the introduction (2/4)…");
+      try { const r2 = await ask("page_meta", P.pageMeta({ ...s, research: srcFor(`${keyword} ${b.h1 || ""}`, 280) }, keyword, intent, b, author, style, lang) + `\n\nYOUR LAST INTRODUCTION HAD THESE PROBLEMS, FIX THEM: ${ip}.\nLAST INTRODUCTION: """${String(m.intro || "").slice(0, 1200)}"""`, { maxTokens: 900 }); count();
+        if (r2 && r2.intro && introProblems(String(r2.intro), keyword).split("; ").filter(Boolean).length < ip.split("; ").length) m2 = { ...m, ...r2 }; } catch (e) { if (e && e.status === "cancelled") throw e; }
+    }
+    st.meta = { title_tag: String(m2.title_tag || b.main_question || keyword).slice(0, 70), meta_description: String(m2.meta_description || "").slice(0, 170),
+      slug: m2.slug || keyword, h1: String(m2.h1 || b.main_question || keyword).replace(/^#+\s*/, ""), intro: String(m2.intro || b.direct_answer || "").replace(/^#+.*\n/gm, "").trim() };
     await save({ sbs: st });
   }
   b.h1 = st.meta.h1;
@@ -509,14 +518,35 @@ async function writeBySections({ s, kbUsed = new Set(), p, keyword, intent, b, a
   for (let i = 0; i < outline.length; i++) {
     if (st.sections[i]) continue;
     const sec = outline[i], prev = i ? String(st.sections[i - 1] || "").split(/\n\n/).filter(x => !/^\s*[#|-]/.test(x)).pop() || "" : st.meta.intro.split(/\n\n/)[0];
-    progress(`Writing section ${i + 1} of ${outline.length}: ${sec.h2.slice(0, 60)} (2/4)…`);
+    progress(`Writing section ${i + 1} of ${outline.length}: ${sec.h2.slice(0, 60)}${etaText(outline.length - i, target)} (2/4)…`);
     const kbs = s.id ? await KB.knowledgeFor(s.id, `${sec.h2} ${sec.notes || ""} ${keyword}`, { k: 3, budgetWords: isFreeProvider() ? 380 : 600 }) : { text: "", sources: [] };
     kbs.sources.forEach(t => kbUsed.add(t));
-    const sSec = { ...s, knowledge: kbs.text || "", research: srcFor(`${sec.h2} ${sec.notes || ""} ${(sec.h3 || []).join(" ")} ${keyword}`, isFreeProvider() ? 420 : 700) };
+    // what earlier sections already said (their opening sentences), so this one builds on them instead of repeating them
+    const earlierText = [st.meta.intro, ...Array.from({ length: i }, (_, k) => st.sections[k] || "")].join("\n\n");
+    const covered = Array.from({ length: i }, (_, k) => { const t = String(st.sections[k] || "").replace(/^## .*\n+/, "").split(/\n\n/).find(x => !/^\s*[#|\-\d]/.test(x)) || ""; return t ? `“${outline[k].h2}”: ${t.split(/(?<=[.!?])\s/)[0].slice(0, 160)}` : ""; }).filter(Boolean).slice(-4).join(" | ");
+    const sSec = { ...s, knowledge: kbs.text || "", covered, exemplar: isFreeProvider() && !/THE PUBLISHER'S OWN WRITING/.test(s.teachText || ""), research: srcFor(`${sec.h2} ${sec.notes || ""} ${(sec.h3 || []).join(" ")} ${keyword}`, isFreeProvider() ? 420 : 700) };
+    const ground = [sSec.research, kbs.text, s.knowledge || "", notes, b.direct_answer || ""].join("\n");
     const ask1 = (fix, cur) => askText("section", P.section(sSec, keyword, intent, b, sec, i, prev.slice(-300), per[i], target, notes, style, lang, fix, cur), { onToken: onDraft ? t => live(t) : null, maxTokens: Math.round(target * 2.6) + 300 });
     let r = await ask1(null, ""); count(); let md = normaliseSection(r.text, sec.h2);
-    const probs = sectionProblems(md, sec, target, keyword) + (r.truncated ? "; it was cut off: finish it, a little shorter" : "");
+    const inv1 = research || kbs.text ? inventedNumbers(md, ground) : [];
+    const probs = [sectionProblems(md, sec, target, keyword), r.truncated ? "it was cut off: finish it, a little shorter" : "",
+      inv1.length ? `these numbers aren't in the sources or the publisher's notes, so they may be made up: replace each with [ADD DATA: ...] unless a source above gives it: ${inv1.slice(0, 3).map(x => `"${x.number}"`).join(", ")}` : "",
+      i && overlapShare(md.replace(/^## .*\n?/, ""), earlierText) > 0.15 ? "it repeats points made earlier in the page: cover only what's new for this heading" : ""].filter(Boolean).join("; ");
     if (probs) { progress(`Improving section ${i + 1} of ${outline.length} (2/4)…`); r = await ask1(probs, md); count(); const md2 = normaliseSection(r.text, sec.h2); if (wordsOf(md2) >= wordsOf(md) * 0.6) md = md2; }
+    // best of two: a weak section is written again from a fresh angle with more variety, and the stronger version is kept
+    const qOpt = { earlier: i ? earlierText : "", ground: research || kbs.text ? ground : null };
+    const mode = qualityMode(), q1 = sectionQuality(md, sec, target, keyword, !!research, qOpt);
+    if (mode === "best" || (mode === "balanced" && q1.score < 72)) {
+      progress(`Writing a second version of section ${i + 1} to compare (2/4)…`);
+      try { const alt = await askText("section", P.section(sSec, keyword, intent, b, sec, i, prev.slice(-300), per[i], target, notes, style, lang, null, "").replace("Write the section now", `${SECOND_ANGLE}\nWrite the section now`),
+          { onToken: onDraft ? t => live(t) : null, maxTokens: Math.round(target * 2.6) + 300, temperature: 0.9 }); count();
+        const md2 = normaliseSection(alt.text, sec.h2), q2 = sectionQuality(md2, sec, target, keyword, !!research, qOpt);
+        (st.bo2 = st.bo2 || []).push({ heading: sec.h2, first: q1.score, second: q2.score, kept: q2.score > q1.score ? 2 : 1 });
+        if (q2.score > q1.score) md = md2; } catch (e) { if (e && e.status === "cancelled") throw e; }
+    }
+    // sentence polish: the vague sentences still left are rewritten one at a time (short, quick jobs a small model does well), or cut
+    if (isFreeProvider() || qualityMode() === "best") { const sp = await sharpenSentences(md, { s, keyword, heading: sec.h2, facts: research ? RS.keyFacts(research, `${sec.h2} ${keyword}`, 4) : "", ground, lang, budget: () => 6 - (st.sharpened || 0), count, progress });
+      if (sp.changed) { md = sp.md; st.sharpened = (st.sharpened || 0) + sp.changed; } }
     // make sure its planned links are in it
     for (const l of per[i]) if (!md.includes(l.url)) md += `\n\nFor more on this, see [${l.anchor}](${l.url}).`;
     st.sections[i] = md; await save({ sbs: st }); live();
@@ -524,7 +554,8 @@ async function writeBySections({ s, kbUsed = new Set(), p, keyword, intent, b, a
   // 3. FAQ
   if (!st.faq) {
     progress("Writing the FAQ (2/4)…");
-    const qs = (b.faqs || []).map(q => typeof q === "string" ? q : q.q).filter(Boolean).slice(0, 6);
+    const paa = (research?.google?.questions || []).map(q => q.question).filter(Boolean);   // what Google shows people asking
+    const qs = [...new Set([...paa.slice(0, 4), ...(b.faqs || []).map(q => typeof q === "string" ? q : q.q).filter(Boolean)])].slice(0, 6);
     live();
     const r = await askText("faq", P.faqSection({ ...s, research: srcFor(`${keyword} ${qs.join(" ")}`, isFreeProvider() ? 350 : 600) }, keyword, qs.length ? qs : [`What is ${keyword}?`, `How long does it take?`, `What do I need to get started?`], b, style, lang), { maxTokens: 1400, onToken: onDraft ? t => live(t) : null }); count();
     st.faq = /^##\s/.test(r.text) ? r.text.replace(/^##\s+.*$/m, "## Frequently asked questions") : `## Frequently asked questions\n\n${r.text}`;
@@ -536,6 +567,127 @@ async function writeBySections({ s, kbUsed = new Set(), p, keyword, intent, b, a
   return { title_tag: st.meta.title_tag, meta_description: st.meta.meta_description, slug: st.meta.slug, h1: st.meta.h1, direct_answer: st.meta.intro.split(/\n\n/)[0],
     body_markdown: body, faqs, internal_links: per.flat(), secondary_keywords: b.secondary_keywords || [], image_suggestions: [], proof_placeholders: [], ai_disclosure: "", cta: b.cta || "", written_by_sections: true };
 }
+// final editor pass: an expert editor rewrites the vaguest sections with concrete detail.
+// Each rewrite is kept only if it is clearly more specific, keeps its links and citations, and doesn't make any check fail.
+async function editorPass({ s, keyword, intent, b, payload, valid, style, lang, notes, progress, count, research, oneByOne, reviewer, checkArgs }) {
+  const md0 = payload.body_markdown || "", before = SP.analyse(md0, { keyword }), max = isFreeProvider() && !reviewer ? 2 : 3;
+  const weak = before.weakest.filter(x => x.score < 62 && x.issues.length && x.heading !== "__intro__").slice(0, max);   // the intro holds the direct answer: left alone
+  const out = { before: before.score, after: before.score, sections: [] };
+  if (!weak.length) return { payload, report: out };
+  progress(`Editor pass: making ${weak.length} vague section${weak.length > 1 ? "s" : ""} more specific (3/4)…`);
+  const oldText = h => (SP.sectionsOf(md0).find(x => x.heading === h) || {}).text || "";
+  const bodyOf = t => String(t || "").replace(/^## .*\n?/, "").trim();
+  const cands = [];
+  if (oneByOne && !reviewer) {
+    const secs = sections(md0).filter(x => !/faq|frequently asked/i.test(x.heading)), ls = md0.split("\n");
+    for (const w of weak) {
+      const i = secs.findIndex(x => x.heading === w.heading); if (i < 0) continue;
+      const cur = ls.slice(secs[i].start, secs[i].end + 1).join("\n"), sec = (b.outline || []).find(o => o.h2 === w.heading) || { h2: w.heading, notes: "" };
+      const sR = research ? { ...s, research: RS.select(research, `${sec.h2} ${sec.notes || ""} ${keyword}`, isFreeProvider() ? 420 : 700).text } : s;
+      progress(`Editor pass: “${w.heading.slice(0, 50)}” (3/4)…`);
+      try { const r = await askText("section", P.section(sR, keyword, intent, b, sec, i, "", [], Math.max(150, wordsOf(cur)), notes, style, lang,
+        `make it specific, the way an expert would write it: ${SP.editNotes(w)}${research ? "; keep the source citations like [2]" : ""}; keep every link`, cur), { maxTokens: Math.round(Math.max(150, wordsOf(cur)) * 2.6) + 300 }); count();
+        cands.push({ heading: w.heading, md: normaliseSection(r.text, w.heading) }); } catch { }
+    }
+  } else {
+    try { const res = await ask("edit_sections", P.editSections(s, keyword, intent, md0, weak.map(w => ({ heading: w.heading, notes: SP.editNotes(w) })), valid, style, lang), { maxTokens: 8000, provider: reviewer || null }); count();
+      for (const x of res.sections || []) { const w = weak.find(y => y.heading.toLowerCase() === String(x.heading || "").trim().toLowerCase()); if (w && x.markdown) cands.push({ heading: w.heading, md: String(x.markdown) }); } } catch { }
+  }
+  let md = md0; const v0 = check(payload, ...checkArgs), was = new Set(v0.checks.filter(k => k.status === "fail").map(k => k.id));
+  for (const c of cands) {
+    const old = oldText(c.heading), nuBody = bodyOf(c.md), o = SP.scoreSection(old, { keyword }).score, n = SP.scoreSection(nuBody, { keyword }).score;
+    let fixed = c.heading === "__intro__" ? nuBody : `## ${c.heading}\n\n${nuBody}`;
+    for (const m of old.matchAll(/(?<!!)\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g)) if (!fixed.includes(m[2])) fixed += `\n\nFor more on this, see [${m[1]}](${m[2]}).`;   // links survive
+    const cites = t => new Set((t.match(/\[(\d{1,2})\](?!\()/g) || [])), oc = cites(old), nc = cites(nuBody);
+    const why = n < o + 8 ? "not more specific" : wordsOf(nuBody) < wordsOf(old) * 0.75 ? "too much was cut" : wordsOf(nuBody) > wordsOf(old) * 1.7 + 40 ? "too long" : [...oc].filter(x => !nc.has(x)).length > oc.size / 2 ? "dropped its source citations" : "";
+    let reason = why;
+    if (!reason) {   // each edit must not break a check that passed before; otherwise only that edit is dropped
+      const next = mergeSections(md, { sections: [{ heading: c.heading, markdown: fixed }] }).md, v1 = check({ ...payload, body_markdown: next }, ...checkArgs);
+      const broke = v1.checks.filter(k => k.status === "fail" && !was.has(k.id));
+      if (broke.length) reason = `made the check “${broke[0].label}” fail`; else md = next;
+    }
+    out.sections.push({ heading: c.heading, before: o, after: n, kept: !reason, ...(reason ? { why: reason } : {}) });
+  }
+  out.after = SP.analyse(md, { keyword }).score;
+  return { payload: md === md0 ? payload : { ...payload, body_markdown: md }, report: out };
+}
+// small models plan thinly: topics most top-ranking pages cover, but the plan misses, are added (as sub-points of the closest section,
+// or as a new section while there's room), so the page isn't missing what searchers expect
+export function strengthenOutline(outline, mustCover = [], maxH2 = SEO.max_h2 - 1) {
+  const words = t => (String(t).toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || []).filter(w => !/^(with|your|that|this|what|when|from|into|about|step|guide|best|more|using)$/.test(w));
+  const out = outline.map(o => ({ ...o, h3: [...(o.h3 || [])] })), added = [];
+  const has = t => { const w = words(t); return w.length && out.some(o => { const all = new Set(words(`${o.h2} ${(o.h3 || []).join(" ")} ${o.notes || ""}`)); return w.filter(x => all.has(x)).length / w.length >= 0.6; }); };
+  for (const topic of mustCover.slice(0, 8)) {
+    const t = String(topic || "").replace(/[?:]+$/, "").trim(); if (!t || t.length > 90 || has(t)) continue;
+    const w = words(t); let best = -1, sc = 0;
+    out.forEach((o, i) => { const all = new Set(words(`${o.h2} ${o.notes || ""}`)), n = w.filter(x => all.has(x)).length; if (n > sc) { sc = n; best = i; } });
+    if (best >= 0 && out[best].h3.length < 4) { out[best].h3.push(t); added.push(t); }
+    else if (out.length < maxH2) { out.push({ h2: t, h3: [], notes: "Most top-ranking pages cover this: explain it specifically and practically." }); added.push(t); }
+  }
+  return { outline: out, added };
+}
+// numbers in the text that appear nowhere in what the AI was given (sources, your knowledge base, your notes) are probably made up
+export function inventedNumbers(md, ground = "") {
+  const g = String(ground || "").replace(/,(?=\d{3})/g, ""), out = [];
+  for (const sent of String(md || "").replace(/^#+ .*$/gm, "").split(/(?<=[.!?])\s+|\n+/)) {
+    if (/\[(ADD|SOURCE|EXPERT)|\]\(https?:|\[\d{1,2}\]/.test(sent)) continue;   // marked for proof, linked or cited
+    for (const m of sent.matchAll(/(?:[$€£₹]\s?)?\b(\d[\d,]*(?:\.\d+)?)\s?(%|percent|x\b|times|million|billion|thousand|k\b|hours?|minutes?|seconds?|days?|weeks?|months?|GB|MB|TB|fps|users|customers|companies|people)/gi)) {
+      const n = m[1].replace(/,/g, ""); if (/^(19|20)\d{2}$/.test(n) || +n <= 10 && !/%|percent|million|billion|users|customers|companies|people/i.test(m[2])) continue;   // years and small everyday counts are fine
+      if (!new RegExp(`(^|[^\\d.])${n.replace(".", "\\.")}([^\\d]|$)`).test(g)) out.push({ number: m[0].trim(), sentence: sent.trim().slice(0, 160) });
+    }
+  }
+  return out;
+}
+// the opening: a direct answer in under 60 words that names the topic, with no filler
+export function introProblems(intro, keyword) {
+  const first = String(intro || "").trim().split(/\n\n/)[0] || "", p = [], w = wordsOf(first), low = first.toLowerCase();
+  if (!first) return "the introduction is missing";
+  if (w > 70) p.push(`the first paragraph has ${w} words: answer the main question directly in under 60`);
+  const kw = coreWordsOf(keyword); if (kw.length && !kw.some(x => low.includes(x))) p.push(`the first paragraph doesn't mention the topic ("${keyword}")`);
+  const fill = FILLER_PHRASES.filter(f => String(intro).toLowerCase().includes(f)); if (fill.length) p.push(`remove filler: ${fill.slice(0, 3).join(", ")}`);
+  if (SP.scoreSection(first).vague.length) p.push("the first paragraph is vague: give the actual answer");
+  return p.join("; ");
+}
+// about how long the rest of the writing takes on this computer (built-in AI, from its measured speed)
+function etaText(sectionsLeft, target) {
+  if (!isFreeProvider() || getSettings().provider !== "local") return "";
+  const sp = localStatus?.().speed; if (!sp || !sp.tps) return "";
+  const mult = qualityMode() === "best" ? 2.2 : qualityMode() === "balanced" ? 1.5 : 1.1, secs = sectionsLeft * target * 1.35 * mult / sp.tps + 60;
+  return `, about ${Math.max(1, Math.round(secs / 60))} min left`;
+}
+// rewrite the vague sentences in a section, one by one; a rewrite is kept only if it's no longer vague and has no made-up numbers
+export async function sharpenSentences(md, { s, keyword, heading, facts = "", ground = "", lang = null, budget = () => 6, count = () => {}, progress = () => {} }) {
+  let out = md, changed = 0;
+  const body = md.replace(/^## .*\n?/, ""), vague = SP.scoreSection(body, { keyword }).vague.map(v => v.text).concat(SP.scoreSection(body, { keyword }).meta);
+  for (const sent of [...new Set(vague)].slice(0, 2)) {
+    if (budget() - changed <= 0) break;
+    const para = out.split(/\n\n/).find(p => p.includes(sent)); if (!para || /^\s*[#|]/.test(para)) continue;
+    progress(`Sharpening a vague sentence in “${heading.slice(0, 40)}” (2/4)…`);
+    let r; try { r = await askText("sentence", P.sharpenSentence(s, keyword, heading, para, sent, facts, lang), { maxTokens: 140, temperature: 0.5 }); count(); } catch (e) { if (e && e.status === "cancelled") throw e; continue; }
+    let nu = String(r.text || "").split("\n").map(x => x.trim()).filter(Boolean)[0] || ""; nu = nu.replace(/^["“'”]+|["“”']+$/g, "").trim();
+    if (/^CUT\.?$/i.test(nu)) { const rest = para.replace(sent, "").replace(/\s{2,}/g, " ").trim(); if (wordsOf(rest) >= 12) { out = out.replace(para, rest); changed++; } continue; }
+    if (!nu || nu.length > sent.length * 2.2 + 60 || SP.isVague(nu) || /^#/.test(nu) || (ground && inventedNumbers(nu, ground + "\n" + sent).length)) continue;
+    if (/[.!?]$/.test(sent) && !/[.!?)\]]$/.test(nu)) nu += ".";
+    out = out.replace(sent, nu); changed++;
+  }
+  return { md: out, changed };
+}
+// how good a written section is, without AI: how specific it is (specific.js), the problems a quick check finds, length, the planned
+// sub-points and (with research) whether it cites its sources. Used to pick the better of two versions.
+export function sectionQuality(md, sec, target, keyword, cites = false, { earlier = "", ground = null } = {}) {
+  const body = String(md || "").replace(/^## .*\n?/, "").trim(), w = wordsOf(body), probs = sectionProblems(md, sec, target, keyword);
+  let score = SP.scoreSection(body, { keyword }).score - (probs ? probs.split("; ").length * 12 : 0);
+  const rep = earlier ? overlapShare(body, earlier) : 0; if (rep > 0.12) score -= Math.round(60 * rep);   // repeats what earlier sections said
+  const inv = ground != null ? inventedNumbers(body, ground).length : 0; score -= Math.min(24, inv * 8);   // numbers nobody gave it
+  if (w < target * 0.6) score -= 15; else if (w > target * 1.8) score -= 8;
+  const h3 = (sec.h3 || []).filter(Boolean); if (h3.length) { const low = body.toLowerCase(), miss = h3.filter(h => !coreWordsOf(h).some(x => low.includes(x))).length; score -= Math.round(10 * miss / h3.length); }
+  if (cites && /\[\d{1,2}\](?!\()/.test(body)) score += 5;
+  return { score: Math.max(0, Math.min(100, score)), words: w, problems: probs, repeats: rep, invented: inv };
+}
+const coreWordsOf = t => String(t).toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || [];
+// Writing quality for the free AI options: "balanced" writes a second version only of weak sections, "best" of every section, "fast" never
+export const qualityMode = () => { const q = getSettings().localQuality; return q === "fast" || q === "best" ? q : isFreeProvider() ? "balanced" : "fast"; };
+const SECOND_ANGLE = "Write it the way an expert who does this every week would explain it to a colleague: open with the single most useful concrete step or fact, include one short worked example (a realistic situation, what to do, what happens), use the KEY FACTS where they fit and cite them, and cut anything a reader already knows.";
 // repair for section-by-section pages: rewrite only the sections with problems (max 3), one at a time
 async function repairBySections({ s, keyword, intent, b, payload, val, ev, fixes, style, lang, notes, page_type, progress, count, round, research = null }) {
   const md = payload.body_markdown, secs = sections(md).filter(x => !/faq|frequently asked/i.test(x.heading)), lines = md.split("\n");
@@ -644,6 +796,14 @@ export async function checkpoint(id) { return store.get(JOB(id), null); }
 export async function dropCheckpoint(id) { return store.del(JOB(id)); }
 
 export async function generate(id, args, progress = () => {}, onDraft = null) {
+  // written with a chosen AI (comparisons): switch for this one page, then switch back (also after a reload, see restoreProvider)
+  const before = getSettings(), swap = args.provider && args.provider !== before.provider ? before.provider : null;
+  if (swap) { try { localStorage.setItem("ce-provider-restore", swap); } catch { } saveSettings({ ...before, provider: args.provider }); }
+  try { return await generateMetered(id, args, progress, onDraft); }
+  finally { if (swap) { saveSettings({ ...getSettings(), provider: swap }); try { localStorage.removeItem("ce-provider-restore"); } catch { } } }
+}
+export function restoreProvider() { try { const p = localStorage.getItem("ce-provider-restore"); if (p) { saveSettings({ ...getSettings(), provider: p }); localStorage.removeItem("ce-provider-restore"); } } catch { } }
+async function generateMetered(id, args, progress = () => {}, onDraft = null) {
   startMeter();
   let last = 0, pend = null, timer = null;
   const draft = onDraft ? md => { pend = md; const now = Date.now(); if (now - last >= 120) { last = now; onDraft(md); pend = null; } else if (!timer) timer = setTimeout(() => { timer = null; if (pend != null) { last = Date.now(); onDraft(pend); pend = null; } }, 130); } : null;
@@ -672,7 +832,14 @@ async function generateInner(id, args, progress, onDraft = null) {
   if (bt?.ymyl) { verify_claims = true; warnings.push(`${bt.label} is a "Your Money or Your Life" topic: before publishing, have a qualified professional review the page and name them with their credentials, and check every fact. Fact-checking is always on for this website.`); }
   // the business's own knowledge for this page: facts plus the most relevant passages (smaller budget for free models)
   const kbAll = await KB.knowledgeFor(id, `${keyword} ${notes}`, { k: isFreeProvider() ? 5 : 8, budgetWords: isFreeProvider() ? 800 : 1600 });
-  const sK = kbAll.text ? { ...s, knowledge: kbAll.text } : s, kbUsed = new Set(kbAll.sources);
+  const teachAll = await TE.get(id), teachText = TE.line(teachAll, { small: isFreeProvider() }), rulesNow = TE.enforceable(teachAll), swapsDone = new Map();
+  // your word rules are applied, not just suggested: before every check, in the title, headings, text and FAQs
+  const enforce = pl => { if (!pl || !rulesNow.swaps.length) return pl;
+    const ap = t => { const r = TE.applySwaps(t, rulesNow.swaps); for (const d of r.done) swapsDone.set(`${d.from}→${d.to}`, (swapsDone.get(`${d.from}→${d.to}`) || 0) + d.n); return r.text; };
+    const out = { ...pl, title_tag: ap(pl.title_tag), h1: ap(pl.h1), meta_description: ap(pl.meta_description), body_markdown: ap(pl.body_markdown),
+      faqs: Array.isArray(pl.faqs) ? pl.faqs.map(f => ({ ...f, q: ap(f.q), a: ap(f.a), question: ap(f.question), answer: ap(f.answer) })) : pl.faqs };
+    if (out.body_markdown !== pl.body_markdown) out.html = mdToHtml(out.body_markdown); return out; };
+  const sK = { ...(kbAll.text ? { ...s, knowledge: kbAll.text } : s), teachText }, kbUsed = new Set(kbAll.sources);
   let locTerms = [];
   if (page_type === "location_page") {
     const det = localDetails(notes);
@@ -706,17 +873,25 @@ async function generateInner(id, args, progress, onDraft = null) {
   if (job.step < 2) {
     progress("Understanding the searcher and planning the page (1/4)…");
     const saved = (await keywords(id)).find(k => k.keyword === keyword.toLowerCase());
-    const serp = saved?.check?.serp?.searched ? saved.check.serp : null;
+    let serp = saved?.check?.serp?.searched ? saved.check.serp : null;
     if (serp) warnings.push("Using your keyword check's research on what currently ranks.");
+    else if (research) { serp = RS.coverage(research, keyword); if (serp) warnings.push(`Planned from what the ${research.sources.filter(x => x.outline).length} pages found by searching cover.`); }
+    if (serp && Array.isArray(serp.must_cover)) await save({ must_cover: serp.must_cover.map(x => x.topic).filter(Boolean).slice(0, 10) });
     const b = await ask2("brief", P.brief(sK, p, keyword, intent, page_type, audience, notes, matches, null, structure, serp, lang), { provider: planner });
     const sat = b.searcher || {}; delete b.searcher;
     await save({ step: 2, b, sat });
   }
+  if (isFreeProvider() && !job.outlined && (job.must_cover || []).length) {
+    const so = strengthenOutline(normaliseOutline(job.b.outline), job.must_cover);
+    if (so.added.length) { job.b.outline = so.outline; warnings.push(`Added to the plan from what top-ranking pages cover: ${so.added.slice(0, 5).map(x => `“${x}”`).join(", ")}.`); }
+    await save({ b: job.b, outlined: true });
+  }
   const b = job.b, sat = job.sat;
-  if (research && !job.deep && searchConfigured()) {
+  if (research && !job.deep && (searchConfigured() || liveSearchFinder())) {
     const { fetchPage, extract } = await import("./crawler.js");
-    const readPage = async u => { const r = await fetchPage(u, { retries: 0 }); if (!r || r.status !== 200 || !r.body) throw new Error(r && r.status ? `it returns ${r.status}` : "no answer"); const d = extract(u, r.body, new URL(u).host); return { title: d.title, text: d._text || "" }; };
-    try { const before = research.sources.length; research = await RS.deepen(research, { keyword, headings: normaliseOutline(b.outline).map(o => o.h2), siteUrl: s.url, readPage, progress, maxNew: isFreeProvider() ? 3 : 4 });
+    const readPage = async u => { const r = await fetchPage(u, { retries: 0 }); if (!r || r.status !== 200 || !r.body) throw new Error(r && r.status ? `it returns ${r.status}` : "no answer");
+      const fin = r.url && /^https?:/.test(r.url) ? r.url : u, d = extract(fin, r.body, new URL(fin).host); return { title: d.title, text: d._text || "", url: fin, date: d.date_modified || d.date_published || "" }; };
+    try { const before = research.sources.length; research = await RS.deepen(research, { keyword, headings: normaliseOutline(b.outline).map(o => o.h2), siteUrl: s.url, readPage, progress, maxNew: isFreeProvider() ? 3 : 4, aiFind: liveSearchFinder() });
       if (research.sources.length > before) warnings.push(`Deep research: read ${research.sources.length - before} more source${research.sources.length - before > 1 ? "s" : ""}, one per section.`); } catch { }
     await save({ research, deep: true });
   }
@@ -738,7 +913,7 @@ async function generateInner(id, args, progress, onDraft = null) {
   for (let r = rounds.length + 1; r <= maxRounds; r++) {
     progress(`Checking quality, round ${r} (3/4)…`);
     const af = autoFix(payload, valid); payload = af.payload; autoFixed.push(...af.fixed);
-    val = check(payload, keyword, page_type, new Set(valid), author, { outline, localTerms: locTerms });
+    payload = enforce(payload); val = check(payload, keyword, page_type, new Set(valid), author, { outline, localTerms: locTerms, mustCover: job.must_cover || [], rules: rulesNow });
     ev = await evaluateSafely(P.evaluate(keyword, intent, sat, sK, payload.body_markdown || "", matches), reviewer); calls.ai++;
     g = gate(val, ev, null, same.length > 0);
     const prevRound = rounds[rounds.length - 1];
@@ -777,6 +952,13 @@ async function generateInner(id, args, progress, onDraft = null) {
     }
     await save({ payload, rounds });
   }
+  // 5. editor pass: the vaguest sections are rewritten with concrete detail (kept only if they really improve)
+  let editor = job.editor || null;
+  if (!editor && payload && payload.body_markdown && (style?.editor_pass !== false)) {
+    try { const ed = await editorPass({ s: sK, keyword, intent, b, payload, valid, style, lang, notes, progress, count: () => calls.ai++, research, oneByOne: bySections, reviewer,
+        checkArgs: [keyword, page_type, new Set(valid), author, { outline, localTerms: locTerms, mustCover: job.must_cover || [], rules: rulesNow }] });
+      payload = ed.payload; editor = ed.report; await save({ payload, editor }); } catch { }
+  }
   let claims = null;
   if (verify_claims) {
     progress("Fact-checking claims with web search (4/4)…");
@@ -793,7 +975,7 @@ async function generateInner(id, args, progress, onDraft = null) {
     claims.corrections_applied = applied; payload.body_markdown = body; }
   }
   const af = autoFix(payload, valid); payload = af.payload; autoFixed.push(...af.fixed);
-  val = check(payload, keyword, page_type, new Set(valid), author, { outline, localTerms: locTerms });
+  payload = enforce(payload); val = check(payload, keyword, page_type, new Set(valid), author, { outline, localTerms: locTerms, mustCover: job.must_cover || [], rules: rulesNow });
   g = gate(val, ev, claims?.summary, same.length > 0);
   // doorway protection: a location page that mostly repeats another location page must not be published
   if (page_type === "location_page") {
@@ -821,6 +1003,14 @@ async function generateInner(id, args, progress, onDraft = null) {
   else warnings.push("No knowledge base for this website yet. Adding product details, case studies and quick facts (Knowledge base in the menu) gives the AI real proof to use, so pages need fewer placeholders.");
   const report = { knowledge: { sources: [...kbUsed], facts: kbAll.facts || 0 }, satisfaction_model: sat, structure, brief: b, matches, warnings, validation: val, evaluation: ev, claims, gate: g, rounds, status: g.status, language: lang.name, ai_calls: calls.ai, hybrid, usage: used,
     note: "Fill every placeholder with real proof and have the named author review before publishing." };
+  if (research || kbAll.text) { const inv = inventedNumbers(payload.body_markdown || "", [...(research?.passages || []).map(x => x.text), kbAll.text || "", notes || "", s.knowledge || ""].join("\n"));
+    if (inv.length) report.warnings = [...(report.warnings || []), `Check these numbers: they aren't in any source read or in your knowledge base, so the AI may have made them up: ${[...new Set(inv.map(x => `“${x.number}”`))].slice(0, 5).join(", ")}.`]; }
+  if (job.sbs?.sharpened) report.warnings = [...(report.warnings || []), `Sharpened ${job.sbs.sharpened} vague sentence${job.sbs.sharpened > 1 ? "s" : ""} one by one (rewritten with specific detail, or cut).`];
+  const bo2 = job.sbs?.bo2 || []; if (bo2.length) { report.best_of_two = bo2; const won = bo2.filter(x => x.kept === 2);
+    report.warnings = [...(report.warnings || []), `Best of two: ${bo2.length} section${bo2.length > 1 ? "s were" : " was"} written twice and the stronger version kept${won.length ? ` (the second version won for ${won.map(x => `“${x.heading}” ${x.first}→${x.second}`).join(", ")})` : " (the first versions were better)"}.`]; }
+  if (editor) { report.editor = editor; const kept = editor.sections.filter(x => x.kept);
+    if (kept.length) report.warnings = [...(report.warnings || []), `Editor pass made ${kept.length} vague section${kept.length > 1 ? "s" : ""} more specific: ${kept.map(x => `“${x.heading === "__intro__" ? "introduction" : x.heading}” ${x.before}→${x.after}`).join(", ")}. Specificity ${editor.before}→${editor.after}/100.`]; }
+  if (swapsDone.size) report.warnings = [...(report.warnings || []), `Applied your word rules: ${[...swapsDone].map(([k, n]) => `${k.replace("→", " → ")} (${n}×)`).join(", ")}.`];
   // copy check: sections that repeat a source word for word are rewritten in the AI's own words (once), then checked again
   if (research && payload && payload.body_markdown) {
     let cp = RS.copied(payload.body_markdown, research);
@@ -841,7 +1031,9 @@ async function generateInner(id, args, progress, onDraft = null) {
     if (c.removed) report.warnings = [...(report.warnings || []), `Removed ${c.removed} citation${c.removed > 1 ? "s" : ""} that the source didn't support. Check those sentences.`]; }
   const item = { id: store.newId(), keyword, intent, page_type, author, title: payload.title_tag || "", slug: payload.slug || "", payload, report, status: g.status, created_at: Date.now(),
     research: job.research ? { sources: job.research.sources, used: payload.sources_used || [], notes: job.research.notes || [], log: (job.research.log || []).slice(0, 40) } : null,
-    versions: [{ v: 1, at: Date.now(), source: "ai", note: "Written by AI", markdown: payload.body_markdown || "" }] };
+    versions: [{ v: 1, at: Date.now(), source: "ai", note: "Written by AI", markdown: payload.body_markdown || "" }],
+    written_with: { provider: getSettings().provider, model: getSettings().provider === "mock" ? "demo" : activeModel() },
+    args: { audience, notes, source_urls: Array.isArray(source_urls) ? source_urls : String(source_urls || "").split(/\s+/).filter(Boolean), verify_claims, research: doResearch } };
   await rememberAuthor(author);
   // names and dates checked against Wikidata (best effort: at most 8 seconds, skipped in Demo mode or when offline)
   if (getSettings().provider !== "mock") try {
@@ -915,7 +1107,7 @@ export async function reviewDraft(id, { keyword = "", draft = "", title_tag = ""
     val.seo_score = Math.round(100 * (val.checks.length - val.fails - 0.5 * val.warns) / val.checks.length); }
   const g = gate(val, ev, claims?.summary, dupe);
   const rev = { id: store.newId(), keyword, intent, page_type, title_tag, meta_description, author, source, source_url, draft, evaluation: ev, audit: au, validation: val, gate: g,
-    claims, matches, highlights: highlights(draft, keyword), at: Date.now() };
+    claims, matches, highlights: [...highlights(draft, keyword), ...(detectLang(draft) === "en" ? SP.vagueHighlights(draft, keyword).slice(0, 20) : [])], at: Date.now() };
   const hist = await store.get(`reviews:${id}`, []); hist.unshift(rev); await store.set(`reviews:${id}`, hist.slice(0, 20));
   return rev;
 }
@@ -1064,6 +1256,15 @@ export function visSummary(rows, siteUrl, { brand = "", competitors = [], questi
   // trend: mention rate per run
   const runs = new Map(); for (const r of ok) { const k = String(r.run_id || r.checked_at); const e = runs.get(k) || { run: k, date: r.checked_at, at: r.at || 0, n: 0, m: 0 }; e.n++; e.m += r.mentioned ? 1 : 0; runs.set(k, e); }
   const trend = [...runs.values()].sort((a, b) => a.at - b.at).slice(-12).map(e => ({ date: e.date, at: e.at, checks: e.n, mention_rate: Math.round(100 * e.m / e.n) }));
+  // weekly trend (weeks start on Monday): mention rate per assistant, and how often you and your main competitors are named
+  const monday = d => { const t = new Date(String(d).slice(0, 10) + "T00:00:00Z"); if (isNaN(t)) return null; t.setUTCDate(t.getUTCDate() - (t.getUTCDay() + 6) % 7); return t.toISOString().slice(0, 10); };
+  const wkRows = new Map(); for (const r of ok) { const w = monday(r.checked_at || new Date(r.at || Date.now()).toISOString()); if (!w) continue; (wkRows.get(w) || wkRows.set(w, []).get(w)).push(r); }
+  const weeks = [...wkRows.keys()].sort().slice(-12), pct = (a, f) => a.length ? Math.round(100 * a.filter(f).length / a.length) : null;
+  const rivals = (competitors.length ? competitors : share_of_voice.filter(e => !e.ours).map(e => e.name)).slice(0, 3);
+  const named = (r, b) => (r.brands || []).some(x => x.trim().toLowerCase() === b.toLowerCase());
+  const weekly = { weeks, overall: weeks.map(w => pct(wkRows.get(w), r => r.mentioned)),
+    engines: Object.fromEntries([...new Set(ok.map(r => r.engine))].map(e => [e, weeks.map(w => pct(wkRows.get(w).filter(r => r.engine === e), r => r.mentioned))])),
+    brands: [{ name: brand || "You", ours: true, values: weeks.map(w => pct(wkRows.get(w), r => r.mentioned)) }, ...rivals.map(b => ({ name: b, ours: false, values: weeks.map(w => pct(wkRows.get(w), r => named(r, b))) }))] };
   // per question
   const qmap = new Map(questions.map(q => [q.question.trim().toLowerCase(), { ...q, results: {}, history: [] }]));
   for (const r of ok) { const k = r.prompt.trim().toLowerCase(); if (!qmap.has(k)) qmap.set(k, { id: null, question: r.prompt, results: {}, history: [] });
@@ -1074,7 +1275,7 @@ export function visSummary(rows, siteUrl, { brand = "", competitors = [], questi
   const gaps = cur.filter(r => !r.mentioned && (r.brands || []).length).map(r => ({ prompt: r.prompt, engine: r.engine, competitors: (r.brands || []).join(", "), checked_at: r.checked_at }));
   return { checks: ok.length, prompts: qrows.length, mention_rate: rate(cur, r => r.mentioned), citation_rate: rate(cur, r => r.cited_url && domainOf(r.cited_url).endsWith(ours)),
     avg_position: posd.length ? Math.round(10 * posd.reduce((t, r) => t + r.position, 0) / posd.length) / 10 : null,
-    engines, share_of_voice, sources, trend, questions: qrows, gaps: gaps.slice(0, 50),
+    engines, share_of_voice, sources, trend, weekly, questions: qrows, gaps: gaps.slice(0, 50),
     top_competitors: share_of_voice.filter(e => !e.ours).map(e => [e.name, e.answers]),
     note: "Each check is one sample. AI answers vary by time, location, account and wording, so look at trends across several runs." };
 }
@@ -1482,6 +1683,7 @@ export async function approve(id, cid, { reviewer, confirmations = [] }) {
     if (wf.resolve_first) { const open = (await commentsFor(id, cid)).filter(c => !c.parent && !c.resolved).length; if (open) problems.push(`${open} comment${open > 1 ? "s are" : " is"} still open (this website requires comments to be resolved before approval).`); } }
   if (item.source_id && !String(arguments[2].fluent || "").trim()) problems.push(`Name the fluent ${LANGS[item.lang] || item.lang} speaker who reviewed this version.`);
   if (problems.length) throw new GuardrailError("Not ready to approve yet: " + problems.join(" "));
+  setTimeout(() => learnFromEdits(id, cid).catch(() => { }), 50);
   item.status = "approved"; item.approved = { by: reviewer.trim(), at: Date.now(), ...(item.source_id ? { fluent: String(arguments[2].fluent).trim() } : {}) }; item.updated_at = Date.now();
   all[i] = item; await store.set(`contents:${id}`, all);
   const live = item.url || (item.published?.status === "publish" ? item.published.link : "");
@@ -1554,6 +1756,16 @@ export async function reportSummary(id, data) {
 }
 
 // remember where a page was published (WordPress post id, links), so the next send updates it instead of creating a duplicate
+// a send date for an approved page (scheduled publishing); the app sends it on that day while it's open
+export async function setPublishOn(id, cid, { date = "", error = "", done = false } = {}) {
+  const [all, i] = await loadItem(id, cid), item = all[i];
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new GuardrailError("Choose a date.");
+  if (date && item.status !== "approved") throw new GuardrailError("Approve the page first.");
+  if (date) item.publish_on = date; else delete item.publish_on;
+  if (error) item.publish_error = String(error).slice(0, 200); else delete item.publish_error;
+  if (done) item.published_by_schedule = Date.now();
+  item.updated_at = Date.now(); await store.set(`contents:${id}`, all); return { publish_on: item.publish_on || "" };
+}
 export async function markPublished(id, cid, info) {
   const all = await contents(id), it = all.find(c => c.id === cid); if (!it) throw new GuardrailError("Page not found.");
   // what's needed to update the same item next time, per platform (Framer project, Webflow collection, HubSpot blog), and where it lives
@@ -2103,20 +2315,33 @@ export async function dupCompare(id, a, b) {
 }
 
 // ---------------- research (sources read before writing) ----------------
+// live web search through your AI provider (Claude, ChatGPT, Gemini), used when there's no search key: the addresses its search tool
+// returned come first, then those it listed; every one is read afterwards, so an address that doesn't exist is simply dropped
+function liveSearchFinder() {
+  const st = getSettings(); if (searchConfigured() || isFreeProvider() || st.provider === "mock" || st.webSearch === false) return st.provider === "mock" ? async kw => ((await ask("find_sources", P.findSources(kw))).sources || []) : null;
+  return async kw => { const r = await ask("find_sources", P.findSources(kw), { webSearch: true, maxSearches: 5, maxTokens: 1500 });
+    if (r && r._no_search) throw new Error("this AI model can't search the web");
+    const seen = new Set(), out = [];
+    for (const x of [...(r?._web || []), ...((r?.sources) || [])]) { const u = String(x.url || "").trim(); if (!/^https?:\/\//.test(u) || seen.has(u)) continue; seen.add(u); out.push({ url: u, title: x.title || "", date: /^\d{4}-\d{2}/.test(x.date || "") ? x.date : "" }); }
+    return out.slice(0, 12); };
+}
 async function researchFor(id, keyword, urls, progress = () => {}) {
   const s = await site(id), pg = await pages(id), { fetchPage, extract } = await import("./crawler.js");
-  const readPage = async u => { const r = await fetchPage(u, { retries: 0 }); if (!r || r.status !== 200 || !r.body) throw new Error(r && r.status ? `it returns ${r.status}` : "no answer"); const d = extract(u, r.body, new URL(u).host); return { title: d.title, text: d._text || "" }; };
+  const readPage = async u => { const r = await fetchPage(u, { retries: 0 }); if (!r || r.status !== 200 || !r.body) throw new Error(r && r.status ? `it returns ${r.status}` : "no answer");
+    const fin = r.url && /^https?:/.test(r.url) ? r.url : u, d = extract(fin, r.body, new URL(fin).host);
+    return { title: d.title, text: d._text || "", url: fin, date: d.date_modified || d.date_published || "", outline: d._outline || [] }; };
+  const aiFind = liveSearchFinder(), aiName = PROVIDERS[getSettings().provider]?.label?.replace(/\s*\(.*\)/, "") || "";
   const ownUrls = findMatches(keyword, pg, 3).filter(m => m.similarity >= 0.2).map(m => m.url);
   const ck = `research-cache:${id}:${keyword.toLowerCase()}|${urls.join(" ")}`, cached = await store.get(ck, null);
   if (cached && Date.now() - cached.at < 864e5) return { r: cached.r, reused: true };
-  const r = await RS.gather({ keyword, siteUrl: s.url, urls, ownUrls, lang: (s.lang || "en").slice(0, 2), max: isFreeProvider() ? 6 : 7, progress, readPage });
+  const r = await RS.gather({ keyword, siteUrl: s.url, urls, ownUrls, lang: (s.lang || "en").slice(0, 2), max: isFreeProvider() ? 8 : 10, progress, readPage, aiFind, aiName });
   await store.set(ck, { at: Date.now(), r }); return { r, reused: false };
 }
 export async function researchPreview(id, keyword, urls = [], progress = () => {}) {
   keyword = String(keyword || "").trim(); if (!keyword) throw new GuardrailError("Type the main keyword first.");
   const clean = (Array.isArray(urls) ? urls : []).map(x => String(x).trim()).filter(x => /^https?:\/\//i.test(x)).slice(0, 8);
   const { r, reused } = await researchFor(id, keyword, clean, progress);
-  return { sources: r.sources, notes: r.notes, reused };
+  return { sources: r.sources, notes: r.notes, reused, google: r.google || null };
 }
 
 // ---------------- refresh drafts: an updated version of a live page, as tracked changes ----------------
@@ -2136,10 +2361,15 @@ export async function refreshDraft(id, url, progress = () => {}) {
   } catch { }
   const imps = await gscImports(id), queries = (imps[0]?.rows || []).filter(x => x.kind === "qp" && norm(x.page) === norm(url)).sort((a, b) => b.clicks - a.clicks).map(x => x.query);
   const kb = await KB.knowledgeFor(id, `${facts.title} ${(dc?.lost_queries || []).map(q => q.query).join(" ")}`, { k: 6, budgetWords: isFreeProvider() ? 600 : 1200 });
+  // what ranks for its main search today: read before updating, so the update brings in what the page is missing now
+  let research = null; const rkw = dc?.lost_queries?.[0]?.query || queries[0] || facts.title || "";
+  if (rkw) try { progress("Searching Google and reading the pages that rank now…"); const rr = await researchFor(id, rkw, [], progress); research = RS.without(rr.r, [url]); if (!research.sources.length) research = null; } catch { }
+  const srcText = research ? [RS.keyFacts(research, rkw, 6), RS.select(research, `${rkw} ${facts.title || ""}`, isFreeProvider() ? 700 : 1200).text].filter(Boolean).join("\n\n") : "";
   progress("Writing the updated version (only what needs changing)…");
-  const res = await ask("refresh", P.refresh(kb.text ? { ...s, knowledge: kb.text } : s, { title_tag: facts.title || "", meta_description: facts.meta_description || "", markdown },
+  const res = await ask("refresh", P.refresh({ ...(kb.text ? { ...s, knowledge: kb.text } : s), ...(srcText ? { research: srcText } : {}) }, { title_tag: facts.title || "", meta_description: facts.meta_description || "", markdown },
     { lost: dc?.lost_queries || [], queries, causes: (dc?.causes || []).map(c => c.text) }, s.style || null), { maxTokens: 16000 });
   if (!String(res.body_markdown || "").trim()) throw new GuardrailError("The AI returned an empty page. Try again.");
+  if (research) res.body_markdown = RS.cite(res.body_markdown, research).md;   // citations [n] become links to the pages read
   const seq = TD.diff(markdown, res.body_markdown), pageRow = (await pages(id)).find(p => norm(p.url) === norm(url));
   const payload = { title_tag: String(res.title_tag || facts.title || ""), meta_description: String(res.meta_description || facts.meta_description || ""), body_markdown: res.body_markdown, slug: (new URL(url).pathname.split("/").filter(Boolean).pop() || "").toLowerCase() };
   payload.html = mdToHtml(payload.body_markdown); payload.h1 = (payload.body_markdown.match(/^# (?!#)(.+)$/m) || [])[1] || "";
@@ -2515,6 +2745,42 @@ export async function aiEdit(id, { keyword = "", text = "", action = "rewrite", 
   if (!out) throw new GuardrailError("The AI returned nothing. Try again.");
   return { text: out };
 }
+// the same page written by another AI (or the same one again), to compare side by side
+export async function compareWrite(id, cid, provider, progress = () => {}, onDraft = null) {
+  const [all, i] = await loadItem(id, cid), src = all[i];
+  if (!src) throw new GuardrailError("Page not found.");
+  const a = src.args || {};
+  const item = await generate(id, { keyword: src.keyword, intent: src.intent, page_type: src.page_type, author: src.author || "", audience: a.audience || "", notes: a.notes || "",
+    source_urls: a.source_urls || [], verify_claims: a.verify_claims !== false, research: a.research !== false, override_duplicate: true, provider }, progress, onDraft);
+  const now = await contents(id), A = now.find(x => x.id === src.id), B = now.find(x => x.id === item.id);
+  if (A && B) { B.compare_of = A.id; A.compares = [...new Set([...(A.compares || []), B.id])]; await store.set(`contents:${id}`, now); }
+  return { a: src.id, b: item.id };
+}
+// what the comparison screen shows for one version
+export function compareSummary(item) {
+  const r = item.report || {}, v = r.validation || {}, md = item.payload?.body_markdown || "", sp = SP.analyse(md, { keyword: item.keyword });
+  return { id: item.id, title: item.payload?.title_tag || item.title || item.keyword, status: item.status, with: item.written_with || null, scores: r.gate?.scores || {}, words: v.word_count || wordsOf(md),
+    placeholders: v.placeholders ?? 0, specific: sp.score, sources: (item.payload?.sources_used || []).length, fails: v.fails ?? 0, warns: v.warns ?? 0, ai_calls: r.ai_calls || 0, html: item.payload?.html || "" };
+}
+// make a saved page's vague sections specific (the same editor pass as when writing); the result is reviewed as tracked changes
+export async function sharpenPage(id, cid, progress = () => {}) {
+  const [all, i] = await loadItem(id, cid), item = all[i], md = item.payload?.body_markdown || "";
+  if (!md.trim()) throw new GuardrailError("This page has no text yet.");
+  const [s, p] = await ctx(id), teach = await TE.get(id);
+  const kb = await KB.knowledgeFor(id, `${item.keyword} ${md.slice(0, 400)}`, { k: isFreeProvider() ? 4 : 6, budgetWords: isFreeProvider() ? 500 : 1000 });
+  const sK = { ...(kb.text ? { ...s, knowledge: kb.text } : s), teachText: TE.line(teach, { small: isFreeProvider() }) };
+  const before = SP.analyse(md, { keyword: item.keyword });
+  if (!before.weakest.some(x => x.score < 62 && x.issues.length && x.heading !== "__intro__")) return { changes: 0, report: { before: before.score, after: before.score, sections: [] }, message: `Already specific (${before.score}/100): no section needs the editor.` };
+  const b = item.report?.brief || { outline: sections(md).map(x => ({ h2: x.heading, notes: "" })) }, calls = { n: 0 };
+  const ed = await editorPass({ s: sK, keyword: item.keyword, intent: item.intent, b, payload: item.payload, valid: p.map(x => x.url), style: s.style || null, lang: detectLanguage(s, p),
+    notes: "", progress, count: () => calls.n++, research: null, oneByOne: isFreeProvider(), reviewer: hybridReviewer(), checkArgs: [item.keyword, item.page_type, new Set(p.map(x => x.url)), item.author || "", {}] });
+  const updated = ed.payload.body_markdown || md, kept = ed.report.sections.filter(x => x.kept);
+  if (updated === md) return { changes: 0, report: ed.report, message: `The editor's rewrites weren't clearly better, so nothing was changed${ed.report.sections.length ? ` (${ed.report.sections.map(x => `“${x.heading}”: ${x.why}`).join("; ")})` : ""}.` };
+  item.refresh = { kind: "instruction", instruction: "Make the vague sections specific", source_url: "", original: { markdown: md, title_tag: item.payload.title_tag || "", meta_description: item.payload.meta_description || "" }, updated,
+    changes_ai: kept.map(x => ({ what: `Made “${x.heading === "__intro__" ? "the introduction" : x.heading}” specific`, why: `specificity ${x.before} → ${x.after}` })), applied: false };
+  item.updated_at = Date.now(); await store.set(`contents:${id}`, all);
+  return { changes: TD.changes(TD.diff(md, updated)).length, report: ed.report };
+}
 // the whole page by instruction ("make the intro shorter and add a comparison table"): the result is reviewed as tracked changes
 export async function aiChangePage(id, cid, { instruction = "" }, onToken = null) {
   instruction = String(instruction || "").trim().slice(0, 600); if (!instruction) throw new GuardrailError("Type what to change.");
@@ -2646,3 +2912,113 @@ export const fullCrawlRun = (id, progress) => FC.run(id, progress);
 export const fullCrawlPause = () => { FC.pause(); return { ok: true }; };
 export async function fullCrawlView(id) { return { status: await FC.status(id), summary: await FC.summaryOf(id), running: FC.running(id), issues: FC.ISSUES.map(([k, l]) => ({ key: k, label: l })) }; }
 export const fullCrawlCsv = id => FC.csv(id);
+
+// three title and description options (each checked against Google's limits)
+export async function titleOptions(id, cid) {
+  const [all, i] = await loadItem(id, cid), item = all[i], s = await site(id), p = item.payload || {};
+  const opening = String(p.body_markdown || "").replace(/^#.*\n+/, "").split(/\n\n/).find(x => x.trim() && !x.startsWith("#")) || "";
+  const r = await ask("title_options", P.titleOptions(s, item.keyword, item.intent, p, opening), { maxTokens: 900 });
+  const options = (r?.options || []).filter(o => o && o.title).slice(0, 3).map(o => ({ title: String(o.title).trim().slice(0, 90), description: String(o.description || "").trim().slice(0, 200), angle: String(o.angle || "").slice(0, 30) }));
+  if (!options.length) throw new GuardrailError("The AI didn't return any options. Try again.");
+  return { options };
+}
+
+// ---------------- Teach the AI ----------------
+export const teachGet = id => TE.get(id);
+export async function teachUpdate(id, { rules = null, examples = null, addRule = "" } = {}) {
+  const t = await TE.get(id);
+  if (Array.isArray(rules)) t.rules = rules.filter(r => r && String(r.rule || "").trim()).map(r => ({ ...r, rule: String(r.rule).trim().slice(0, 200) })).slice(0, 25);
+  if (Array.isArray(examples)) t.examples = examples.filter(e => e && String(e.text || "").trim()).map(e => ({ ...e, text: String(e.text).slice(0, 2000) })).slice(0, 3);
+  if (addRule.trim()) TE.addRules(t, [addRule.trim()], "you");
+  await TE.save(id, t); return t;
+}
+// your best pages: read each one and keep a short sample of its writing
+export async function teachExamples(id, urls = [], progress = () => {}) {
+  const { readPageMarkdown } = await import("./crawler.js"), t = await TE.get(id), out = [];
+  for (const u of urls.slice(0, 3)) { progress(`Reading ${u.replace(/^https?:\/\/[^/]+/, "") || "/"}…`);
+    try { const d = await readPageMarkdown(u), text = TE.snippet(String(d.markdown || "").replace(/^#{1,6} .*$/gm, ""));   // headings out: the sample is about the writing
+      if (text) out.push({ url: u, title: d.title || u, text }); } catch (e) { progress(`Couldn't read ${u}: ${e.message}`); } }
+  if (!out.length) throw new GuardrailError("Couldn't read any of those pages. Choose others.");
+  t.examples = out; await TE.save(id, t); return t;
+}
+// ---------------- ready-made setups (presets.js): fill in a website's profile in one click ----------------
+export function presetSuggestion(url) { const k = presetFor(url); return k ? { key: k, label: PRESETS[k].label } : null; }
+export async function applyPreset(id, key, { overwrite = false } = {}) {
+  const P0 = PRESETS[key]; if (!P0) throw new GuardrailError("Unknown setup.");
+  const s = await site(id), out = { profile: [], style: 0, facts: 0, documents: 0, keywords: 0, competitors: 0, rules: 0 };
+  const f = {}; for (const k of ["business_type", "product", "audience"]) if (overwrite || !String(s[k] || "").trim() || (k === "business_type" && s.business_type_guessed)) { f[k] = P0[k]; out.profile.push(k); }
+  if (f.business_type) f.business_type_guessed = false;
+  const st = { ...(s.style || {}) }; for (const [k, v] of Object.entries(P0.style || {})) if (overwrite || !String(st[k] || "").trim()) { st[k] = v; out.style++; }
+  f.style = st; await updateSite(id, f);
+  const have = (await KB.list(id)).find(d => d.kind === "facts")?.text || "", lines = have.split("\n").map(x => x.trim()).filter(Boolean), labels = new Set(lines.map(l => l.split(":")[0].toLowerCase()));
+  const add = P0.facts.filter(l => overwrite || !labels.has(l.split(":")[0].toLowerCase())); if (add.length) { await KB.setFacts(id, [...lines.filter(l => !overwrite || !add.some(a => a.split(":")[0].toLowerCase() === l.split(":")[0].toLowerCase())), ...add].join("\n")); out.facts = add.length; }
+  const titles = new Set((await KB.list(id)).map(d => d.title.toLowerCase()));
+  for (const d of P0.documents || []) if (!titles.has(d.title.toLowerCase())) { await KB.add(id, { ...d, source: "preset" }); out.documents++; }
+  try { const r = await addKeywords(id, P0.keywords || [], "preset"); out.keywords = r?.added ?? (P0.keywords || []).length; } catch { }
+  for (const c of P0.competitors || []) try { await addCompetitor(id, c); out.competitors++; } catch { }
+  const t = await TE.get(id), before = (t.rules || []).length; TE.addRules(t, P0.rules || [], "setup"); await TE.save(id, t); out.rules = (t.rules || []).length - before;
+  return out;
+}
+// ---------------- learn from what ranks: how your pages do on Google ----------------
+const normU = u => String(u || "").replace(/^https?:\/\/(www\.)?/, "").replace(/[#?].*$/, "").replace(/\/$/, "").toLowerCase();
+// clicks, impressions and position per page for the last 28 days (Search Console connection), or from the latest upload
+export async function pagePerformance(id) {
+  const m = new Map();
+  try { const G = await import("./gscconn.js"), conn = await G.get(id);
+    if (conn && conn.property) { const day = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+      for (const r of await G.queryRange(id, ["page"], day(31), day(3), { rowLimit: 2000 })) m.set(normU(r.keys?.[0]), { url: r.keys?.[0], clicks: r.clicks || 0, impressions: r.impressions || 0, position: +(r.position || 0).toFixed(1) });
+      if (m.size) return { source: "Search Console, last 28 days", pages: m }; } } catch { }
+  const imp = (await gscImports(id))[0];
+  for (const r of (imp?.rows || []).filter(x => x.kind === "page" && x.page)) m.set(normU(r.page), { url: r.page, clicks: r.clicks || 0, impressions: r.impressions || 0, position: +(r.position || 0).toFixed(1) });
+  return { source: imp ? `your upload (${imp.label || "latest"})` : "", pages: m };
+}
+// the site's pages that do best on Google (good positions and real clicks), to use as writing examples
+export async function rankingWinners(id, { limit = 8 } = {}) {
+  const { source, pages } = await pagePerformance(id); if (!pages.size) return { source, pages: [] };
+  const list = [...pages.values()].filter(p => { try { const path = new URL(p.url).pathname; return path !== "/" && !/\/(pricing|login|signup|contact|about|careers|legal|privacy|terms)\b/i.test(path); } catch { return false; } })
+    .filter(p => p.clicks > 0 && p.position > 0 && p.position <= 15).sort((a, b) => b.clicks - a.clicks).slice(0, limit);
+  return { source, pages: list };
+}
+// pages written here that have been live for 30 days or more: how each one does
+export async function writtenPerformance(id) {
+  const { source, pages } = await pagePerformance(id), out = [];
+  for (const c of await contents(id)) {
+    const url = c.url || c.published?.page_url || (["publish", "live"].includes(c.published?.status) ? c.published?.link : ""), at = c.published?.at || c.approved?.at || 0;
+    if (!url || !at) continue; const days = Math.floor((Date.now() - at) / 864e5), p = pages.get(normU(url));
+    out.push({ id: c.id, title: c.payload?.title_tag || c.title || c.keyword, keyword: c.keyword, url, days, ...(p ? { clicks: p.clicks, impressions: p.impressions, position: p.position } : {}),
+      verdict: days < 30 ? "too early" : !p ? "no Google data" : p.position <= 10 && p.clicks >= 5 ? "winning" : p.impressions >= 100 && p.position > 20 ? "struggling" : "in progress" });
+  }
+  return { source, pages: out.sort((a, b) => (b.clicks || 0) - (a.clicks || 0)) };
+}
+// the written pages that win on Google become the AI's writing examples
+export async function learnFromWinners(id, progress = () => {}) {
+  const w = (await writtenPerformance(id)).pages.filter(p => p.verdict === "winning").slice(0, 3).map(p => p.url);
+  const urls = w.length ? w : (await rankingWinners(id, { limit: 3 })).pages.map(p => p.url);
+  if (!urls.length) throw new GuardrailError("No pages with Google clicks yet. Connect Search Console (Performance → Import & connect) or upload an export, then try again.");
+  const t = await teachExamples(id, urls, progress); return { used: urls, from_written: !!w.length, examples: t.examples.length };
+}
+// a rating on a draft: "needs work" reasons and notes become rules
+export async function rateDraft(id, cid, { good = true, reasons = [], note = "" }) {
+  const [all, i] = await loadItem(id, cid), item = all[i], t = await TE.get(id);
+  item.rating = { good: !!good, reasons: reasons.filter(r => TE.REASONS[r]), note: String(note || "").slice(0, 300), at: Date.now() }; await store.set(`contents:${id}`, all);
+  t.ratings = [...(t.ratings || []), { cid, good: !!good, reasons: item.rating.reasons, at: Date.now() }].slice(-200);
+  if (!good) TE.addRules(t, [...item.rating.reasons.map(r => TE.REASONS[r][1]), ...(note.trim() ? [note.trim()] : [])], "your feedback");
+  await TE.save(id, t); return { ok: true, rules: t.rules.length };
+}
+// learn from how a draft was edited before approval: simple comparisons first, then the AI's reading of the changes
+export async function learnFromEdits(id, cid) {
+  const [all, i] = await loadItem(id, cid), item = all[i]; if (!item || item.learned_at) return { skipped: true };
+  const draft = item.versions?.[0]?.markdown || "", final = item.payload?.body_markdown || ""; if (!draft || !final) return { skipped: true };
+  const t = await TE.get(id), found = TE.rulesFromEdit(draft, final);
+  if (draft.trim() !== final.trim()) { try { const r = await ask("learn_rules", P.learnRules(draft, final), { maxTokens: 500 }); found.push(...((r?.rules || []).filter(x => typeof x === "string").slice(0, 4))); } catch { } }
+  TE.addRules(t, found, `edits to “${(item.title || item.keyword || "").slice(0, 60)}”`);
+  t.learned = [...(t.learned || []), { cid, at: Date.now(), rules: found.length, unchanged: draft.trim() === final.trim() }].slice(-100);
+  await TE.save(id, t);
+  const [all2, j] = await loadItem(id, cid); all2[j].learned_at = Date.now(); await store.set(`contents:${id}`, all2);
+  return { rules: found };
+}
+export async function learnFromAllApproved(id, progress = () => {}) {
+  const items = (await contents(id)).filter(c => ["approved", "published"].includes(c.status) && !c.learned_at && c.versions?.length > 1); let n = 0;
+  for (const c of items.slice(0, 20)) { progress(`Learning from “${(c.title || c.keyword).slice(0, 50)}” (${++n} of ${Math.min(20, items.length)})…`); await learnFromEdits(id, c.id).catch(() => { }); }
+  return { pages: n, teach: await TE.get(id) };
+}

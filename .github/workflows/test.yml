@@ -1,0 +1,16 @@
+# Runs Content Engine's automated checks (tests/smoke.mjs) on every push and pull request.
+# A green tick next to a commit on GitHub means every check passed; a red cross means something broke (open it to see which).
+name: Tests
+on: [push, pull_request]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npx playwright install --with-deps chromium
+      - run: npm test

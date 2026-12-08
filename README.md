@@ -564,6 +564,141 @@ stay in this browser (they aren't synced). The summary lists each problem with i
 pages", tagged **template** when nearly every page in a section has it, so one template fix solves them all), and what changed since the last
 crawl; download every page's problems as CSV. The biggest problems also become to-dos.
 
+## Live web research (like ChatGPT and Claude)
+
+When writing reads sources and there's no Tavily or Brave key, Content Engine asks your AI provider to search the live web with its own
+search tool (Claude's web search, ChatGPT's web search, Gemini's Google Search), taking the addresses the search actually returned. Each page
+is then read in full, so an address that doesn't exist is dropped, and sites that refuse automated reading are skipped with a note. Sources keep
+their dates; the AI sees a dated source list and is told to prefer the newest information and mention the year for things that change. When
+3 or more searched pages are read, their shared headings (roughly what ranks today) feed the page plan: topics most pages cover, questions,
+and the usual format. Deep research can search per section this way too (three sections at most, to keep costs low). It needs Claude,
+ChatGPT or Gemini with "Use web search" on in Settings → AI; each search adds a small charge on your AI account.
+
+## Writing quality checks added
+
+Two more checks run on every written page (as warnings, so they never block publishing): **Covers what top pages cover** (when 3 or
+more searched pages were read, or a keyword check was run: "4 of 5 topics covered; missing: …") and **Up to date** (an old year in the title or
+a heading, like "Best tools in 2024", or phrases such as "as of 2023"; historical facts like "founded in 2019" are fine). Sources are read
+strongest first: your list and website, then official or reference pages, then newer before older; pages over three years old are noted.
+In My pages → Edit, **3 title ideas, with Google preview** writes three title and description options and shows each the way Google would,
+measured in pixels and cut off where Google would, with **Use this** to fill them in.
+
+## Teach the AI
+
+The AI learns your way of writing the way ChatGPT and Claude learn about you, without retraining the model: everything it learns goes
+into every planning and writing request, for every AI provider, and you can see, edit and remove it (Setup → **Teach the AI**).
+**Your best pages:** tick up to 3 pages; a short sample of each (its introduction and one of its best passages) teaches tone and structure,
+never facts. **Learning from your edits:** when you approve a page, it compares the AI's draft with your final version: words you swap
+again and again ("Say 'teams', not 'users'"), phrases you keep deleting, shorter introductions, plus the AI's reading of the changes. Use
+**Learn from pages I've already approved** for earlier pages. **Ratings:** 👍 / 👎 on every draft in My pages; each 👎 reason (too
+generic, wrong tone, too long, too thin, inaccurate, poor structure, too salesy) and any note becomes a rule. Up to 25 rules are kept, the
+most confirmed first. The built-in AI also offers the newer Qwen3.5 models (2B, 4B and 9B); Qwen3.5 4B is the new recommendation.
+
+## Automated tests
+
+`npm test` runs Content Engine's automated checks (tests/smoke.mjs) in a real browser, in Demo mode, against a small sample website in
+tests/fixtures/site: every screen opens, reading a website, Site health, Ctrl+K search, Teach the AI, writing a page (live text and your
+rules applied), AI editing with undo, the editor pass, ratings, the core learning and checking logic, and the landing page with sign-in. GitHub runs the same
+checks on every push (.github/workflows/test.yml): a green tick next to a commit means they all passed. Run `npx playwright install
+chromium` once before the first local run.
+
+## Your rules are enforced
+
+Word rules from Teach the AI ("Say “teams”, not “users”") are applied to every written page (title, headings, text and FAQs; links, code and
+addresses are left alone), and the page notes how many were changed. Banned phrases ("Avoid phrases like …") are flagged by the
+**Follows your rules** check.
+
+## The front page and the dashboard
+
+The site's front page (`/`, public/index.html) is a public landing page that explains Content Engine; its **Open the dashboard** buttons go to
+the app at **`/app`** (public/app.html). Bookmark `/app` to go straight to the dashboard. With accounts turned on, `/app` shows the sign-in.
+The screenshots on the landing page (public/assets) are real captures of the dashboard in Demo mode.
+
+## Built version, phones, dark mode, accessibility, Trupeer setup, weekly summary, help, AI trend
+
+- **Built version**: Netlify now runs `npm run build` (build.mjs) and serves `dist/`: the app's JavaScript bundled and minified with esbuild
+  into one main file plus pieces that load only when a feature is used (21 requests at start instead of 55). Edit files in `public/`; `npm run
+  preview:dist` shows the built version locally, and `npm test` checks both.
+- **Phones**: every screen checked at phone width with no sideways scrolling; panels are tighter, scores show two per row, and My pages shows
+  pages as cards.
+- **Dark mode**: every screen checked for text contrast (all text passes WCAG AA); browser controls follow dark mode.
+- **Accessibility**: every screen passes an automated axe check (WCAG 2 A/AA and best practices); sidebar headings have readable contrast.
+- **Trupeer setup** (Websites, shown for trupeer.ai): fills in what Trupeer offers, who it's for, the writing style, 12 quick facts, a product
+  overview and a dated pricing page in the knowledge base, 15 starter keywords, 5 competitors and 4 writing rules. Anything already filled in is
+  kept; applying it twice doesn't duplicate anything. Facts come from trupeer.ai (October 2026); check prices before quoting them.
+- **Weekly summary email** (Settings → Alerts, day: Monday): besides what changed, each website now lists pages ready for review, how many
+  were written and approved this week, what's scheduled to go out, and the top to-dos for the week. Needs RESEND_API_KEY and MONITOR_FROM in
+  Netlify, team sync, and weekly monitoring turned on.
+- **Help pages**: a "How this works" button next to every screen's title opens a short guide: what it's for, how to use it, what to know.
+- **AI answers, week by week**: two new charts: how often each assistant (ChatGPT, Gemini, Claude) mentions you per week, and you versus your
+  main competitors per week.
+
+## Tours, comparisons, learning from Google, backups and scheduled sending
+
+- **Guided tours**: the first visit to Write a page, and the first written page, walk through each part with a spotlight (once per browser;
+  "Take the tour" starts it again).
+- **Compare with another AI**: on a written page, write the same keyword with another AI (or the same one again) and see both versions side by
+  side: verdict, every score, specific writing, words, gaps to fill, sources cited. Both stay in My pages.
+- **Learn from what ranks** (Teach the AI): how each written page does on Google once it has been live 30 days (from Search Console), and a
+  button that makes the pages winning on Google the AI's writing examples (your site's best-ranking pages if none of yours win yet).
+- **Refresh drafts read Google first**: updating a page that's losing clicks now searches its main query, reads the pages that rank now, and
+  cites them in the update.
+- **My pages**: filter by stage (needs work, ready for review, approved, published), search, sign-off progress, and the platform each page went to.
+- **Scheduled sending**: an approved page can get a send date; on that day it's sent to the connected WordPress, Webflow, HubSpot or Framer site
+  the next time the app is open in that browser.
+- **Automatic backups**: a compressed copy of everything is kept in the browser every week (last 4) and before any restore, listed under
+  Settings → Team & data with Restore and Download. Home reminds you to download one if you haven't for 30 days.
+- **Faster start**: the main files download in parallel, the zip reader and Demo answers load only when used, and libraries are cached for a week.
+
+## Reading Google before writing
+
+With "Read sources before writing" on (the default), the app searches Google for the keyword and reads the pages that rank, one per
+website, four at a time (up to 10 pages; 8 with the free AI options), skipping video and social sites. Google's "People also ask"
+questions and related searches go into the page plan, so the page answers what searchers actually ask. Every page read is split into
+passages; each section is written from the passages most relevant to it and cites them, and deep research reads one more page per section.
+
+Google results come through Serper (serper.dev: 2,500 free searches, no card). Add the key in Settings → Web search, or set SERPER_API_KEY
+in Netlify for the whole team. Google's own Custom Search API is closed to new customers and shuts down on 1 January 2027, so it isn't used.
+Tavily and Brave still work (web results, not Google's), and Claude, ChatGPT and Gemini can search the web themselves.
+
+## Built-in AI (free, in your browser)
+
+The built-in AI runs an open model (Qwen3.5 by default) on your computer's graphics chip with WebGPU; nothing you write leaves the browser.
+- It runs in a background thread (a Web Worker), so the app stays responsive while it writes. Browsers that can't do that run it on the page.
+- Settings suggests the model that suits your computer, and graphics chips without 16-bit maths get the 32-bit build of the same model
+  automatically. If a model is too big for the graphics memory, it switches to the next one down when that one is already downloaded.
+- Writing uses Qwen's recommended settings for prose (gentle push away from repeating), JSON uses steadier settings, and if the model gets
+  stuck repeating the same words it is stopped and the repeat is cut.
+- If the graphics chip resets mid-way, the model restarts and the request is tried again once.
+- Writing quality (Settings, for the Built-in AI and Ollama): **Balanced** writes a second version of any weak section from a fresh angle
+  (an expert explaining to a colleague, with a worked example and the key facts) and keeps whichever scores better; **Best** does that for
+  every section; **Fast** writes each section once. The score is calculated without AI: specificity, problems found, length, the planned
+  sub-points and source citations. Each section also gets its own short list of key facts from the sources, which small models use better
+  than long passages.
+- Planning: topics most top-ranking pages cover but the plan misses are added to it (as sub-points, or a new section while there's room),
+  and Google's "People also ask" questions lead the FAQ.
+- The introduction is checked (a direct answer under 60 words that names the topic, no filler or vague sentences) and rewritten once if not.
+- Each section is told what earlier sections already said, and a section that repeats them scores lower and is fixed.
+- Numbers that appear in no source, knowledge base entry or note are flagged as possibly made up: the section is asked to replace them
+  with [ADD DATA: …], and any left are listed on the page's report.
+- Small models are shown a short example of the writing wanted (on an unrelated topic, so they copy its shape, not its content) unless
+  Teach the AI already has examples from your own pages.
+- Sentence polish: vague sentences still left after writing are rewritten one at a time (a short, quick job small models do well), using
+  the section's key facts, or cut if nothing specific can be said. A rewrite is kept only if it's no longer vague and adds no made-up numbers.
+- While writing, the progress line estimates the minutes left from the measured speed.
+- Settings shows how fast it runs on your computer. An already-downloaded model starts in the background when you open Write a page,
+  My pages or Ask AI. "Think before planning" lets Qwen models think through the page plan (slower, better outlines).
+
+## Specific writing and the editor pass
+
+Every English page gets a **Specific, concrete writing** score (Checks tab): each section is scored on how much real detail it gives
+(numbers, named tools and settings, examples, steps) versus vague sentences that would fit any topic ("plays a crucial role", "unlock
+valuable insights", "in this section we will explore"). After the quality rounds, an **editor pass** rewrites the two or three vaguest
+sections with concrete detail, using placeholders where the real detail isn't known. Each rewrite is kept only if it is clearly more
+specific, keeps its links and citations, isn't much shorter or longer, and doesn't make any other check fail. On a saved page, **Make vague
+sections specific** runs the same editor and shows the result as tracked changes to accept or reject. Turn the automatic pass off with
+`editor_pass: false` in the writing style. Draft reviews highlight vague sentences too.
+
 ## Weekly monitoring
 
 Once a week (on the day you choose), even with no browser open, each website gets a quick check and you get an email:

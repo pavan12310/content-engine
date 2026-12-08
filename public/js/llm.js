@@ -1,13 +1,14 @@
 // llm.js - one interface for Claude, ChatGPT (OpenAI) and Gemini, called straight from the browser with the user's own key.
 // Keys never touch our server. Each provider's web search tool is used for fact-checking and AI-answer checks.
 import { rulesText } from "./rules.js";
-import { mockResponse } from "./mock.js";
+// Demo mode answers load only when Demo mode is used
+const mockResponse = async (task, prompt) => (await import("./mock.js")).mockResponse(task, prompt);
 
 export const PROVIDERS = {
   claude: { label: "Claude (Anthropic)", keyHelp: "console.anthropic.com → API Keys", defaultModel: "claude-sonnet-5-5", keyPrefix: "sk-ant-" },
   openai: { label: "ChatGPT (OpenAI)", keyHelp: "platform.openai.com → API keys", defaultModel: "gpt-5.5", keyPrefix: "sk-" },
   gemini: { label: "Gemini (Google)", keyHelp: "aistudio.google.com → Get API key", defaultModel: "gemini-2.5-pro", keyPrefix: "" },
-  local: { label: "Built-in AI (free, in your browser)", keyless: true, defaultModel: "Qwen3-4B-q4f16_1-MLC" },
+  local: { label: "Built-in AI (free, in your browser)", keyless: true, defaultModel: "Qwen3.5-4B-q4f16_1-MLC" },
   ollama: { label: "Ollama (free, on your computer)", keyless: true, defaultModel: "qwen3:8b", defaultUrl: "http://localhost:11434" },
 };
 const SYSTEM = "You are a senior SEO content strategist and editor. You follow Google's official Search guidance exactly. " +
@@ -107,13 +108,14 @@ async function claude(s, prompt, { maxTokens, webSearch, maxSearches, timeoutMs 
   const headers = { "content-type": "application/json", "x-api-key": s.keys.claude, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" };
   const body = { model: activeModel(s), max_tokens: maxTokens, system: arguments[2].system || SYSTEM, messages: [{ role: "user", content: prompt }] };
   if (webSearch) body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: maxSearches }];
-  const u = { input: 0, output: 0, searches: 0 }, add = d => { u.input += d.usage?.input_tokens || 0; u.output += d.usage?.output_tokens || 0; u.searches += d.usage?.server_tool_use?.web_search_requests || 0; };
+  const web = [], u = { input: 0, output: 0, searches: 0 }, add = d => { u.input += d.usage?.input_tokens || 0; u.output += d.usage?.output_tokens || 0; u.searches += d.usage?.server_tool_use?.web_search_requests || 0;
+    for (const b of d.content || []) if (b.type === "web_search_tool_result" && Array.isArray(b.content)) for (const r of b.content) if (r.url) web.push({ url: r.url, title: r.title || "", date: r.page_age || "" }); };
   let d = await call("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body) }, { timeoutMs }); add(d);
   for (let i = 0; i < 4 && d.stop_reason === "pause_turn"; i++) {
     body.messages = [...body.messages, { role: "assistant", content: d.content }];
     d = await call("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body) }, { timeoutMs }); add(d);
   }
-  return { text: (d.content || []).filter(b => b.type === "text").map(b => b.text).join(""), truncated: d.stop_reason === "max_tokens", usage: u };
+  return { text: (d.content || []).filter(b => b.type === "text").map(b => b.text).join(""), truncated: d.stop_reason === "max_tokens", usage: u, web };
 }
 // OpenAI's writing address leaves out the browser permission header on error replies, so the browser hides the real
 // reason and reports a generic network failure. When that happens, ask the readable models address what's wrong instead.
@@ -140,8 +142,9 @@ async function openai(s, prompt, { maxTokens, webSearch, timeoutMs }) {
   catch (e) { throw await openaiWhy(e, s); }
   const text = typeof d.output_text === "string" && d.output_text ? d.output_text
     : (d.output || []).filter(o => o.type === "message").flatMap(o => o.content || []).filter(c => c.type === "output_text").map(c => c.text).join("");
+  const web = (d.output || []).filter(o => o.type === "message").flatMap(o => o.content || []).flatMap(c => c.annotations || []).filter(a => a.type === "url_citation" && a.url).map(a => ({ url: a.url, title: a.title || "" }));
   return { text, truncated: d.status === "incomplete" && /max_output_tokens/.test(d.incomplete_details?.reason || ""),
-    usage: { input: d.usage?.input_tokens || 0, output: d.usage?.output_tokens || 0, searches: (d.output || []).filter(o => o.type === "web_search_call").length } };
+    usage: { input: d.usage?.input_tokens || 0, output: d.usage?.output_tokens || 0, searches: (d.output || []).filter(o => o.type === "web_search_call").length }, web };
 }
 async function gemini(s, prompt, { maxTokens, webSearch, timeoutMs }) {
   const model = activeModel(s).replace(/^models\//, "");
@@ -153,8 +156,9 @@ async function gemini(s, prompt, { maxTokens, webSearch, timeoutMs }) {
   const c = d.candidates?.[0], text = (c?.content?.parts || []).map(p => p.text || "").join("");
   if (!text && c?.finishReason && c.finishReason !== "MAX_TOKENS") throw new LLMError(c.finishReason === "SAFETY" ? "Gemini declined to answer (safety filter). Try rewording, or another provider." : `Gemini stopped: ${c.finishReason}`, 0);
   if (!c && d.promptFeedback?.blockReason) throw new LLMError(`Gemini blocked the request: ${d.promptFeedback.blockReason}`, 0);
+  const web = (c?.groundingMetadata?.groundingChunks || []).map(g => g.web).filter(w => w && w.uri).map(w => ({ url: w.uri, title: w.title || "", via_google: true }));
   return { text, truncated: c?.finishReason === "MAX_TOKENS",
-    usage: { input: d.usageMetadata?.promptTokenCount || 0, output: d.usageMetadata?.candidatesTokenCount || 0, searches: c?.groundingMetadata?.webSearchQueries?.length || 0 } };
+    usage: { input: d.usageMetadata?.promptTokenCount || 0, output: d.usageMetadata?.candidatesTokenCount || 0, searches: c?.groundingMetadata?.webSearchQueries?.length || 0 }, web };
 }
 const RUN = { claude, openai, gemini };
 
@@ -192,7 +196,7 @@ export async function ask(task, prompt, { maxTokens = 8000, webSearch = false, m
   activity(1);
   try {
     let res, noSearch = webSearch && !useSearch;   // free options can't search the web: callers see _no_search
-    try { res = await run(prompt, { maxTokens, webSearch: useSearch, maxSearches, timeoutMs: tmo }); }
+    try { res = await run(prompt, { maxTokens, webSearch: useSearch, maxSearches, timeoutMs: tmo, task }); }
     catch (e) {
       if (useSearch && e.status === 400 && /tool|search|grounding/i.test(e.message)) { res = await run(prompt, { maxTokens, webSearch: false, maxSearches, timeoutMs: tmo }); noSearch = true; }
       else throw e;
@@ -212,6 +216,7 @@ export async function ask(task, prompt, { maxTokens = 8000, webSearch = false, m
     }
     out = cleanChoices(out);
     if (noSearch && out && typeof out === "object") out._no_search = true;   // callers can tell the answer didn't use live search
+    if (res && Array.isArray(res.web) && res.web.length && out && typeof out === "object") out._web = res.web;   // the addresses the AI's own web search returned
     return out;
   } finally { activity(-1); }
 }
@@ -242,29 +247,56 @@ export async function listModels(provider, key) {
 
 // ---------- free options: built-in AI (WebLLM, runs in the browser) and Ollama (runs on your computer) ----------
 export const LOCAL_MODELS = [
-  { id: "Qwen3-4B-q4f16_1-MLC", name: "Qwen3 4B", gb: 3.4, note: "Recommended: good writing for its size" },
+  { id: "Qwen3.5-4B-q4f16_1-MLC", name: "Qwen3.5 4B", gb: 3.9, note: "Recommended: the newest generation, clearly better writing" },
+  { id: "Qwen3.5-9B-q4f16_1-MLC", name: "Qwen3.5 9B", gb: 6.4, note: "Best quality; needs 16 GB of memory or more" },
+  { id: "Qwen3.5-2B-q4f16_1-MLC", name: "Qwen3.5 2B", gb: 2.2, note: "Smaller and faster; for 8 GB computers" },
+  { id: "Qwen3-4B-q4f16_1-MLC", name: "Qwen3 4B", gb: 3.4, note: "The previous generation" },
   { id: "Llama-3.2-3B-Instruct-q4f16_1-MLC", name: "Llama 3.2 3B", gb: 2.2, note: "Faster and smaller, simpler writing" },
-  { id: "Qwen3-8B-q4f16_1-MLC", name: "Qwen3 8B", gb: 5.6, note: "Best quality; needs 16 GB of memory" },
+  { id: "Qwen3-8B-q4f16_1-MLC", name: "Qwen3 8B", gb: 5.6, note: "The previous generation; needs 16 GB of memory" },
   { id: "gemma-2-2b-it-q4f16_1-MLC", name: "Gemma 2 2B", gb: 1.9, note: "Smallest; for older computers" },
 ];
 export const LOCAL_CONTEXT = 12288;   // tokens the built-in model can read + write at once (raised from the 4,096 default)
 // WebGPU must actually give us a graphics adapter: some browsers expose the API but have no usable GPU
+// WebGPU must actually give us a graphics adapter: some browsers expose the API but have no usable GPU.
+// Also reads what the chip can do: 16-bit maths (shader-f16) and the largest memory block it allows.
 let GPU_CHECK = null;
 export function webgpuSupported() {
   if (!GPU_CHECK) GPU_CHECK = (async () => {
-    if (typeof navigator === "undefined" || !navigator.gpu) return { ok: false, why: "This browser doesn't support WebGPU." };
-    try { const a = await navigator.gpu.requestAdapter(); if (!a) return { ok: false, why: "WebGPU is available but no usable graphics chip was found (it may be turned off or not supported)." };
-      return { ok: true, fallback: !!a.isFallbackAdapter }; } catch (e) { return { ok: false, why: "WebGPU failed to start: " + e.message }; }
+    const g = typeof navigator !== "undefined" ? navigator.gpu : null;
+    if (!g) return { ok: false, why: "This browser doesn't support WebGPU." };
+    try { const a = await g.requestAdapter({ powerPreference: "high-performance" }); if (!a) return { ok: false, why: "WebGPU is available but no usable graphics chip was found (it may be turned off or not supported)." };
+      const info = a.info || {};
+      return { ok: true, fallback: !!(a.isFallbackAdapter || info.isFallbackAdapter), f16: !!a.features?.has?.("shader-f16"), maxBufferGB: (a.limits?.maxBufferSize || 0) / 1e9,
+        memoryGB: typeof navigator.deviceMemory === "number" ? navigator.deviceMemory : null, vendor: info.vendor || "", arch: info.architecture || "" }; }
+    catch (e) { return { ok: false, why: "WebGPU failed to start: " + e.message }; }
   })();
   return GPU_CHECK;
 }
-let LOCAL = { engine: null, model: null, loading: null };
-export function localStatus() { return { loaded: LOCAL.model, loading: !!LOCAL.loading }; }
+// chips without 16-bit maths run the 32-bit build of the same model (about 30% bigger) instead of failing
+export function resolveLocalModel(model, gpu) { return gpu && gpu.ok && !gpu.f16 && /q4f16_1/.test(model) ? model.replace("q4f16_1", "q4f32_1") : model; }
+// the model that suits this computer (browsers report memory only up to 8 GB, so 8 means "8 GB or more")
+export function recommendLocalModel(gpu) {
+  if (!gpu || !gpu.ok) return null;
+  const mem = gpu.memoryGB, pick = id => ({ id, ...LOCAL_MODELS.find(m => m.id === id) });
+  if (gpu.fallback) return { ...pick("Qwen3.5-2B-q4f16_1-MLC"), why: "This computer would run the AI on its processor (no graphics chip), so the smallest good model keeps waits bearable." };
+  if (mem && mem < 4) return { ...pick("gemma-2-2b-it-q4f16_1-MLC"), why: `This computer reports ${mem} GB of memory, so the smallest model is safest.` };
+  if (mem && mem < 8) return { ...pick("Qwen3.5-2B-q4f16_1-MLC"), why: `This computer reports ${mem} GB of memory: the 2B model fits comfortably.` };
+  return { ...pick("Qwen3.5-4B-q4f16_1-MLC"), why: "This computer has 8 GB of memory or more: the 4B model gives the best balance of quality and speed. With 16 GB or more, Qwen3.5 9B writes better still." };
+}
+// when a model is too big for the graphics memory, the next one down
+const SMALLER = { "Qwen3.5-9B-q4f16_1-MLC": "Qwen3.5-4B-q4f16_1-MLC", "Qwen3-8B-q4f16_1-MLC": "Qwen3.5-4B-q4f16_1-MLC", "Qwen3.5-4B-q4f16_1-MLC": "Qwen3.5-2B-q4f16_1-MLC",
+  "Qwen3-4B-q4f16_1-MLC": "Qwen3.5-2B-q4f16_1-MLC", "Qwen3.5-2B-q4f16_1-MLC": "gemma-2-2b-it-q4f16_1-MLC", "Llama-3.2-3B-Instruct-q4f16_1-MLC": "gemma-2-2b-it-q4f16_1-MLC" };
+const gpuMemErr = e => /out of memory|\boom\b|allocat|exceeds|maxbuffersize|maxstoragebuffer|too large|createbuffer|device.{0,20}lost|lost.{0,10}device/i.test(String(e && e.message || e));
+const deviceLost = e => /device.{0,20}lost|lost.{0,10}device|disposed|instance reference no longer exists|gpudevice/i.test(String(e && e.message || e));
+
+let LOCAL = { engine: null, model: null, loading: null, worker: null, speed: null };
+try { LOCAL.speed = JSON.parse(localStorage.getItem("ce-local-speed") || "null"); } catch { }
+export function localStatus() { return { loaded: LOCAL.model, loading: !!LOCAL.loading, worker: !!LOCAL.worker, speed: LOCAL.speed }; }
 // download (first time) and start a built-in model; progress(text, fraction) is called while it loads
 // enough browser storage for the model? (private windows allow very little; normal windows about 60% of the free disk)
-async function localStorageCheck(model, webllm) {
-  const info = LOCAL_MODELS.find(m => m.id === model), needGB = (info?.gb || 2) * 1.1;
-  try { if (await webllm.hasModelInCache(model)) return; } catch { }
+async function localStorageCheck(model, webllm, run = model) {
+  const info = LOCAL_MODELS.find(m => m.id === model), needGB = (info?.gb || 2) * (run !== model ? 1.35 : 1.1);
+  try { if (await webllm.hasModelInCache(run)) return; } catch { }
   try { if (navigator.storage?.persist) await navigator.storage.persist(); } catch { }   // keep the model; don't let the browser clear it to save space
   let est = null; try { est = await navigator.storage?.estimate?.(); } catch { }
   if (!est || !est.quota) return;
@@ -276,21 +308,44 @@ async function localStorageCheck(model, webllm) {
       : `Not enough free space: the browser can store about ${freeGB.toFixed(1)} GB here, and this model needs about ${needGB.toFixed(1)} GB. Free up disk space on your computer, or choose a smaller model (Gemma 2 2B needs about 2 GB).`, "storage");
   }
 }
+// the model runs in a background thread (a Web Worker), so the page stays responsive while it writes; if a browser can't do that,
+// it runs on the page itself as before (remembered, so the background thread isn't tried again every time)
+const NO_WORKER = "ce-local-noworker";
+const workerOk = () => { if (getSettings().localNoWorker) return false; try { return typeof Worker !== "undefined" && !localStorage.getItem(NO_WORKER); } catch { return typeof Worker !== "undefined"; } };
+async function createEngine(webllm, run, progress) {
+  const cfg = { initProgressCallback: r => progress(r.text || "", r.progress ?? 0) }, chat = { context_window_size: LOCAL_CONTEXT };
+  if (workerOk() && webllm.CreateWebWorkerMLCEngine) {
+    let w = null;
+    try { w = new Worker(new URL("./local-worker.js", import.meta.url), { type: "module" }); const e = await webllm.CreateWebWorkerMLCEngine(w, run, cfg, chat); LOCAL.worker = w; return e; }
+    catch (e) {
+      try { w && w.terminate(); } catch { }
+      if (/failed to fetch|network|quota|storage/i.test(String(e && e.message || e)) || gpuMemErr(e)) throw e;   // real problems, not the thread
+      try { localStorage.setItem(NO_WORKER, "1"); } catch { }
+    }
+  }
+  LOCAL.worker = null;
+  return webllm.CreateMLCEngine(run, cfg, chat);
+}
+async function unloadLocal() {
+  try { if (LOCAL.engine) await LOCAL.engine.unload(); } catch { }
+  try { if (LOCAL.worker) LOCAL.worker.terminate(); } catch { }
+  LOCAL.engine = null; LOCAL.model = null; LOCAL.worker = null;
+}
 export async function loadLocalModel(model, progress = () => {}) {
-  if (LOCAL.engine && LOCAL.model === model) return LOCAL.engine;
+  if (LOCAL.engine && LOCAL.model === model && !(LOCAL.worker && getSettings().localNoWorker)) return LOCAL.engine;   // background thread just turned off: restart on the page
   const gpu = await webgpuSupported();
   if (!gpu.ok) throw new LLMError(`This browser can't run the built-in AI: ${gpu.why} Use a recent Chrome or Edge on a computer, or choose Ollama or an API provider.`, "no_webgpu");
   if (LOCAL.loading) return LOCAL.loading;
+  const run = resolveLocalModel(model, gpu);
   LOCAL.loading = (async () => {
     const webllm = await import("../vendor/web-llm/index.js");
-    await localStorageCheck(model, webllm);
-    if (LOCAL.engine) { try { await LOCAL.engine.unload(); } catch { } LOCAL.engine = null; }
+    await localStorageCheck(model, webllm, run);
+    await unloadLocal();
     // a dropped connection during a large download stops it; files already downloaded are kept, so try again from there
     const netErr = e => /failed to fetch|networkerror|load failed|network error|err_network|err_internet|err_connection/i.test(String(e && e.message || e));
     for (let attempt = 1; ; attempt++) {
       try {
-        const engine = await webllm.CreateMLCEngine(model, { initProgressCallback: r => progress(attempt > 1 ? `${r.text || ""} (resumed, try ${attempt} of 6)` : (r.text || ""), r.progress ?? 0) },
-          { context_window_size: LOCAL_CONTEXT });
+        const engine = await createEngine(webllm, run, (t, f) => progress(attempt > 1 ? `${t} (resumed, try ${attempt} of 6)` : t, f));
         LOCAL.engine = engine; LOCAL.model = model; return engine;
       } catch (e) {
         if (!netErr(e) || attempt >= 6) throw e;
@@ -302,16 +357,33 @@ export async function loadLocalModel(model, progress = () => {}) {
   try { return await LOCAL.loading; }
   catch (e) {
     if (e instanceof LLMError) throw e;
-    const m = String(e && e.message || e);
+    const m = String(e && e.message || e), name = LOCAL_MODELS.find(x => x.id === model)?.name || model;
     if (/failed to fetch|networkerror|load failed|err_blocked|network error/i.test(m)) throw new Error("The model download kept failing, even after 6 tries. Check your internet connection and try again: files already downloaded are kept, so it continues from where it stopped. If it fails straight away every time, something may be blocking huggingface.co or hf.co.");
     if (/quota/i.test(m)) throw new Error("The browser ran out of storage space for this model. Use a normal (not private) window, free up disk space, or choose a smaller model.");
+    if (gpuMemErr(e)) {
+      const down = SMALLER[model], dn = LOCAL_MODELS.find(x => x.id === down);
+      // too big for this graphics chip: switch to the next model down by itself if it's already downloaded, otherwise say which to pick
+      if (down && await localModelCached(down)) {
+        try { const st = getSettings(); saveSettings({ ...st, models: { ...(st.models || {}), local: down } }); } catch { }
+        window.dispatchEvent?.(new CustomEvent("local-ai-switched", { detail: { from: name, to: dn?.name || down, why: "not enough graphics memory" } }));
+        LOCAL.loading = null; return loadLocalModel(down, progress);
+      }
+      throw new LLMError(`${name} needs more graphics memory than this computer has free. Close other tabs and apps that use graphics (games, video calls, other AI tabs) and try again${dn ? `, or choose ${dn.name} (${dn.gb} GB) in Settings → AI` : ""}.`, "gpu_memory");
+    }
     if (/shader-f16/i.test(m)) throw new Error("This computer's graphics chip can't run this model version. Choose another model in the list.");
     throw e;
   }
   finally { LOCAL.loading = null; }
 }
 export async function localModelCached(model) {
-  try { const webllm = await import("../vendor/web-llm/index.js"); return await webllm.hasModelInCache(model); } catch { return false; }
+  try { const webllm = await import("../vendor/web-llm/index.js"), gpu = await webgpuSupported(); return await webllm.hasModelInCache(resolveLocalModel(model, gpu)); } catch { return false; }
+}
+// start an already-downloaded model in the background (no download), so the first request doesn't wait for it
+export async function warmLocal() {
+  const st = getSettings(); if (st.provider !== "local" || LOCAL.engine || LOCAL.loading) return false;
+  const model = st.models?.local || PROVIDERS.local.defaultModel;
+  if (!(await localModelCached(model))) return false;
+  try { await loadLocalModel(model, (t, f) => window.dispatchEvent(new CustomEvent("local-ai-progress", { detail: { text: t, progress: f, warm: true } }))); return true; } catch { return false; }
 }
 // small models can't read our full prompts: keep the most useful parts
 const estTokens = t => Math.ceil(t.length / 3.6);
@@ -324,26 +396,64 @@ export function compactPrompt(prompt, maxChars) {
   if (t.length > maxChars) t = t.slice(0, Math.floor(maxChars * 0.6)) + "\n…\n" + t.slice(t.length - Math.floor(maxChars * 0.4));
   return t;
 }
-async function localRun(s, prompt, { maxTokens, timeoutMs, system = null, text: plain = false }) {
-  const model = s.models.local || PROVIDERS.local.defaultModel;
-  const engine = await loadLocalModel(model, (txt, f) => window.dispatchEvent(new CustomEvent("local-ai-progress", { detail: { text: txt, progress: f } })));
-  const sys = system || SYSTEM, budget = LOCAL_CONTEXT - Math.min(maxTokens, 4500) - estTokens(sys) - 150;
-  const p = compactPrompt(prompt, Math.max(4000, budget * 3.6)), max = Math.max(512, Math.min(maxTokens, LOCAL_CONTEXT - estTokens(sys + p) - 100));
-  const qwen3 = /qwen3/i.test(model);
-  let timer, onCancel;
-  const stop = new Promise((_, rej) => {
-    timer = setTimeout(() => { engine.interruptGenerate(); rej(new LLMError(`The built-in AI didn't finish within ${Math.round(timeoutMs / 60000)} minutes. Try a smaller model or a shorter task.`, "timeout")); }, timeoutMs);
-    onCancel = () => { engine.interruptGenerate(); rej(new LLMError("Stopped.", "cancelled")); }; CANCEL.signal.addEventListener("abort", onCancel, { once: true });
-  });
-  try {
-    const req = fmt => engine.chat.completions.create({ messages: [{ role: "system", content: sys }, { role: "user", content: p + (qwen3 ? "\n/no_think" : "") }],
-      max_tokens: max, temperature: plain ? 0.7 : 0.6, ...(plain ? {} : fmt) });
-    let r;
-    try { r = await Promise.race([stop, req(LOCAL_JSON())]); }
-    catch (e) { if (plain || LOCAL_NO_GRAMMAR || !grammarFailed(e)) throw e; LOCAL_NO_GRAMMAR = true; r = await Promise.race([stop, req({})]); }
-    const text = String(r.choices?.[0]?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-    return { text, truncated: r.choices?.[0]?.finish_reason === "length", usage: { input: r.usage?.prompt_tokens || 0, output: r.usage?.completion_tokens || 0, searches: 0 } };
-  } finally { clearTimeout(timer); CANCEL.signal.removeEventListener("abort", onCancel); }
+// small models sometimes get stuck repeating the same words until they run out of room; this spots the loop at the end of the text
+// and returns where to cut (keeping one copy), or -1
+export function findLoop(t, { minLen = 12, maxLen = 400 } = {}) {
+  const n = t.length;
+  for (let L = minLen; L <= maxLen && L * 3 <= n; L++) {
+    const a = t.slice(n - L);
+    if ((a.match(/\p{L}{3,}/gu) || []).length < 4 || t.slice(n - 2 * L, n - L) !== a || t.slice(n - 3 * L, n - 2 * L) !== a) continue;
+    let cut = n - 2 * L; while (cut - L >= 0 && t.slice(cut - L, cut) === a) cut -= L;   // every earlier copy too
+    return cut + L;
+  }
+  return -1;
+}
+// sampling that suits each job: prose gets a little variety and a gentle push away from repeating itself (the settings Qwen
+// recommends for writing); JSON stays steady, since penalties on repeated words would also punish repeated JSON keys
+export function localSampling(model, plain) {
+  return plain ? { temperature: 0.7, top_p: 0.8, presence_penalty: /qwen/i.test(model) ? 1.0 : 0.4, frequency_penalty: 0.15 } : { temperature: 0.3, top_p: 0.9 };
+}
+// one way to run the built-in model for every request: streamed (so loops can be stopped early), in the background thread,
+// with the job's sampling, optional thinking for planning, and one automatic restart if the graphics chip resets mid-way
+async function localGenerate(s, prompt, o) {
+  const model = s.models.local || PROVIDERS.local.defaultModel, onToken = o.onToken || (() => {});
+  const think = !!s.localThink && ["brief", "keyword_plan", "strategy"].includes(o.task) && /qwen3/i.test(model);
+  const sys = o.system || SYSTEM, extra = think ? 2500 : 0, budget = LOCAL_CONTEXT - Math.min(o.maxTokens + extra, 6500) - estTokens(sys) - 150;
+  const p = compactPrompt(prompt, Math.max(4000, budget * 3.6)), max = Math.max(512, Math.min(o.maxTokens + extra, LOCAL_CONTEXT - estTokens(sys + p) - 100));
+  const qwen3 = /qwen3/i.test(model), user = p + (qwen3 && !think ? "\n/no_think" : "");
+  for (let attempt = 1; ; attempt++) {
+    const engine = await loadLocalModel(model, (txt, f) => window.dispatchEvent(new CustomEvent("local-ai-progress", { detail: { text: txt, progress: f } })));
+    let text = "", fin = "", usage = null, timer, onCancel, stopped = null, looped = false, chunks = 0; const t0 = Date.now();
+    timer = setTimeout(() => { stopped = new LLMError(`The built-in AI didn't finish within ${Math.round(o.timeoutMs / 60000)} minutes. Try a smaller model or a shorter task.`, "timeout"); try { engine.interruptGenerate(); } catch { } }, o.timeoutMs);
+    onCancel = () => { stopped = new LLMError("Stopped.", "cancelled"); try { engine.interruptGenerate(); } catch { } }; CANCEL.signal.addEventListener("abort", onCancel, { once: true });
+    try {
+      const mk = fmt => engine.chat.completions.create({ messages: [{ role: "system", content: sys }, { role: "user", content: user }], max_tokens: max, stream: true, stream_options: { include_usage: true },
+        ...localSampling(model, o.text), ...(o.temperature ? { temperature: o.temperature } : {}), ...(o.text ? {} : fmt) });
+      let it; try { it = await mk(LOCAL_JSON()); } catch (e) { if (o.text || LOCAL_NO_GRAMMAR || !grammarFailed(e)) throw e; LOCAL_NO_GRAMMAR = true; it = await mk({}); }
+      try {
+        for await (const ch of it) {
+          const t = ch.choices?.[0]?.delta?.content; if (t) { text += t; onToken(shown(text));
+            if (++chunks % 24 === 0) { const vis = shown(text), cut = findLoop(vis.slice(-1600)); if (cut >= 0) { text = vis.slice(0, vis.length - Math.min(1600, vis.length) + cut).trimEnd(); looped = true; try { engine.interruptGenerate(); } catch { } break; } } }
+          if (ch.choices?.[0]?.finish_reason) fin = ch.choices[0].finish_reason; if (ch.usage) usage = ch.usage;
+        }
+      } catch (e) {
+        if (!o.text && !text && grammarFailed(e) && !LOCAL_NO_GRAMMAR) { LOCAL_NO_GRAMMAR = true; continue; }   // ask again without JSON rules
+        if (!looped) throw e;
+      }
+      if (stopped) throw stopped;
+      if (!looped) { const vis = shown(text), cut = findLoop(vis); if (cut >= 0) { text = vis.slice(0, cut).trimEnd(); looped = true; } }   // a loop that ended right at the limit
+      // how fast this computer runs the model (shown in Settings, and used for time estimates)
+      const outTok = usage?.completion_tokens || Math.round(text.length / 3.6), secs = (Date.now() - t0) / 1000;
+      if (outTok > 60 && secs > 1) { let dec = null; try { dec = Number((String(await engine.runtimeStatsText()).match(/decod\w*:\s*([\d.]+)/i) || [])[1]) || null; } catch { }
+        LOCAL.speed = { model, tps: dec || +(outTok / secs).toFixed(1), at: Date.now(), worker: !!LOCAL.worker }; try { localStorage.setItem("ce-local-speed", JSON.stringify(LOCAL.speed)); } catch { }
+        window.dispatchEvent?.(new CustomEvent("local-ai-speed", { detail: LOCAL.speed })); }
+      return { text: shown(text).trim(), truncated: !looped && fin === "length", looped, usage: { input: usage?.prompt_tokens || 0, output: usage?.completion_tokens || 0, searches: 0 } };
+    } catch (e) {
+      if (e && (e.status === "cancelled" || e.status === "timeout")) throw e;
+      if (attempt === 1 && deviceLost(e)) { await unloadLocal(); window.dispatchEvent?.(new CustomEvent("local-ai-progress", { detail: { text: "The graphics chip reset: restarting the model and trying again…", progress: 0 } })); continue; }
+      throw e;
+    } finally { clearTimeout(timer); CANCEL.signal.removeEventListener("abort", onCancel); }
+  }
 }
 // JSON for the built-in AI: a schema that allows any fields (asking for "any JSON" without one crashes this engine version, and its
 // strict mode would otherwise only allow an empty object). If the engine still can't build its JSON rules, ask without them for the rest
@@ -351,13 +461,14 @@ async function localRun(s, prompt, { maxTokens, timeoutMs, system = null, text: 
 let LOCAL_NO_GRAMMAR = false;
 const LOCAL_JSON = () => LOCAL_NO_GRAMMAR ? {} : { response_format: { type: "json_object", schema: JSON.stringify({ type: "object", additionalProperties: true }) } };
 const grammarFailed = e => /grammar|response.?format|std::string|json.?schema/i.test(String(e && e.message || e));
-async function ollamaRun(s, prompt, { maxTokens, timeoutMs, system = null, text: plain = false }) {
+const localRun = (s, prompt, o) => localGenerate(s, prompt, { ...o, onToken: null });
+async function ollamaRun(s, prompt, { maxTokens, timeoutMs, system = null, text: plain = false, temperature = null }) {
   prompt = compactPrompt(prompt, 26000);   // local models read faster and stay focused with shorter prompts
   const base = (s.ollamaUrl || PROVIDERS.ollama.defaultUrl).replace(/\/+$/, ""), model = s.models.ollama || PROVIDERS.ollama.defaultModel;
   // Ollama's model runner can crash (usually out of memory) or still be loading: wait and retry before giving up
   let d, lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { d = await ollamaChat(base, model, prompt, { maxTokens, timeoutMs, system, plain }); break; }
+    try { d = await ollamaChat(base, model, prompt, { maxTokens, timeoutMs, system, plain, temperature }); break; }
     catch (e) {
       lastErr = e; const crashed = /unexpected EOF|model runner|llama runner|exited|terminated|out of memory|unable to allocate/i.test(e.message);
       if (e.status === "cancelled" || e.status === "timeout" || !(crashed || e.status === 500 || e.status === 503) || attempt === 2) {
@@ -370,10 +481,10 @@ async function ollamaRun(s, prompt, { maxTokens, timeoutMs, system = null, text:
   return { text: String(d.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim(), truncated: d.done_reason === "length",
     usage: { input: d.prompt_eval_count || 0, output: d.eval_count || 0, searches: 0 } };
 }
-async function ollamaChat(base, model, prompt, { maxTokens, timeoutMs, system, plain }) {
+async function ollamaChat(base, model, prompt, { maxTokens, timeoutMs, system, plain, temperature = null }) {
   return call(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model, stream: false, ...(plain ? {} : { format: "json" }), think: false, messages: [{ role: "system", content: system || SYSTEM }, { role: "user", content: prompt }],
-      options: { num_ctx: 16384, num_predict: maxTokens, temperature: plain ? 0.7 : 0.6 } }) }, { timeoutMs, retries: 0 });
+      options: { num_ctx: 16384, num_predict: maxTokens, temperature: temperature || (plain ? 0.7 : 0.6), ...(plain ? { top_p: 0.8, presence_penalty: 1.0 } : {}) } }) }, { timeoutMs, retries: 0 });
 }
 RUN.local = localRun; RUN.ollama = ollamaRun;
 
@@ -433,28 +544,11 @@ const STREAM = {
     const base = (s.ollamaUrl || PROVIDERS.ollama.defaultUrl).replace(/\/+$/, ""), model = s.models.ollama || PROVIDERS.ollama.defaultModel;
     let text = "", last = null;
     await streamRead(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, stream: true, ...(o.text ? {} : { format: "json" }), think: false,
-      messages: [{ role: "system", content: o.system || SYSTEM }, { role: "user", content: prompt }], options: { num_ctx: 16384, num_predict: o.maxTokens, temperature: o.text ? 0.7 : 0.6 } }) }, { timeoutMs: o.timeoutMs, ndjson: true, onData: d => {
+      messages: [{ role: "system", content: o.system || SYSTEM }, { role: "user", content: prompt }], options: { num_ctx: 16384, num_predict: o.maxTokens, temperature: o.temperature || (o.text ? 0.7 : 0.6), ...(o.text ? { top_p: 0.8, presence_penalty: 1.0 } : {}) } }) }, { timeoutMs: o.timeoutMs, ndjson: true, onData: d => {
       if (d.error) throw new LLMError(`Ollama: ${d.error}`, 0); if (d.message?.content) { text += d.message.content; o.onToken(shown(text)); } if (d.done) last = d; } });
     return { text: shown(text).trim(), truncated: last?.done_reason === "length", usage: { input: last?.prompt_eval_count || 0, output: last?.eval_count || 0, searches: 0 } };
   },
-  async local(s, prompt, o) {
-    const model = s.models.local || PROVIDERS.local.defaultModel;
-    const engine = await loadLocalModel(model, (txt, f) => window.dispatchEvent(new CustomEvent("local-ai-progress", { detail: { text: txt, progress: f } })));
-    const sys = o.system || SYSTEM, budget = LOCAL_CONTEXT - Math.min(o.maxTokens, 4500) - estTokens(sys) - 150;
-    const p = compactPrompt(prompt, Math.max(4000, budget * 3.6)), max = Math.max(512, Math.min(o.maxTokens, LOCAL_CONTEXT - estTokens(sys + p) - 100)), qwen3 = /qwen3/i.test(model);
-    let text = "", fin = "", usage = null, timer, onCancel, stopped = null;
-    timer = setTimeout(() => { stopped = new LLMError(`The built-in AI didn't finish within ${Math.round(o.timeoutMs / 60000)} minutes. Try a smaller model or a shorter task.`, "timeout"); engine.interruptGenerate(); }, o.timeoutMs);
-    onCancel = () => { stopped = new LLMError("Stopped.", "cancelled"); engine.interruptGenerate(); }; CANCEL.signal.addEventListener("abort", onCancel, { once: true });
-    try {
-      const mk = fmt => engine.chat.completions.create({ messages: [{ role: "system", content: sys }, { role: "user", content: p + (qwen3 ? "\n/no_think" : "") }], max_tokens: max, temperature: o.text ? 0.7 : 0.6, stream: true, stream_options: { include_usage: true },
-        ...(o.text ? {} : fmt) });
-      let it; try { it = await mk(LOCAL_JSON()); } catch (e) { if (o.text || LOCAL_NO_GRAMMAR || !grammarFailed(e)) throw e; LOCAL_NO_GRAMMAR = true; it = await mk({}); }
-      try { for await (const ch of it) { const t = ch.choices?.[0]?.delta?.content; if (t) { text += t; o.onToken(shown(text)); } if (ch.choices?.[0]?.finish_reason) fin = ch.choices[0].finish_reason; if (ch.usage) usage = ch.usage; } }
-      catch (e) { if (!o.text && !text && grammarFailed(e)) { LOCAL_NO_GRAMMAR = true; const x = new LLMError("JSON rules unavailable; asking again without them", 0); x.fallback = true; throw x; } throw e; }
-      if (stopped) throw stopped;
-      return { text: shown(text).trim(), truncated: fin === "length", usage: { input: usage?.prompt_tokens || 0, output: usage?.completion_tokens || 0, searches: 0 } };
-    } finally { clearTimeout(timer); CANCEL.signal.removeEventListener("abort", onCancel); }
-  }
+  local: (s, prompt, o) => localGenerate(s, prompt, o)
 };
 // stream when asked to (and no web search, which these replies handle in several rounds); otherwise, or if streaming fails, the normal request
 async function runFn(s, prompt, o) {
@@ -473,7 +567,7 @@ async function mockStream(text, onToken) { if (!onToken) return; const parts = S
 export function cleanText(t) {
   return String(t || "").replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*```(?:markdown|md)?\s*\n/i, "").replace(/\n```\s*$/, "").trim();
 }
-export async function askText(task, prompt, { maxTokens = 2000, provider = null, timeoutMs = null, onToken = null } = {}) {
+export async function askText(task, prompt, { maxTokens = 2000, provider = null, timeoutMs = null, onToken = null, temperature = null } = {}) {
   const base = getSettings(), s = provider ? { ...base, provider } : base;
   if (s.provider === "mock") { activity(1); meter("mock", { input: Math.round(prompt.length / 4), output: 400 }); try { const t = cleanText(await mockResponse(task, prompt)); await mockStream(t, onToken); return { text: t, truncated: false }; } finally { activity(-1); } }
   if (!isConfigured(s)) throw new LLMError("Add your API key in Settings first.", 0);
@@ -481,7 +575,7 @@ export async function askText(task, prompt, { maxTokens = 2000, provider = null,
   activity(1);
   try {
     let r;
-    try { r = await runFn(s, prompt, { maxTokens, webSearch: false, maxSearches: 0, timeoutMs: tmo, system: SYSTEM_TEXT, text: true, onToken }); recordUsage(s.provider, r.usage); meter(s.provider, r.usage); }
+    try { r = await runFn(s, prompt, { maxTokens, webSearch: false, maxSearches: 0, timeoutMs: tmo, system: SYSTEM_TEXT, text: true, onToken, task, temperature }); recordUsage(s.provider, r.usage); meter(s.provider, r.usage); }
     catch (e) { if (e.status !== "cancelled") recordUsage(s.provider, { error: true }); throw e; }
     return { text: cleanText(r.text), truncated: !!r.truncated };
   } finally { activity(-1); }
