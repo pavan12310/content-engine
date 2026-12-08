@@ -14,13 +14,8 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
-# the dashboard lives at /app (app.html); the front page is the public landing page
-[[redirects]]
-  from = "/app/"
-  to = "/app"
-  status = 301
-  force = true
-
+# the dashboard lives at /app (app.html); the front page is the public landing page.
+# Netlify matches "/app" and "/app/" alike, so one rule covers both (a separate /app/ -> /app redirect would loop).
 [[redirects]]
   from = "/app"
   to = "/app.html"

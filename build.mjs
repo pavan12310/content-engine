@@ -21,6 +21,6 @@ const r = await build({
 });
 // app.html: only the main file needs an early fetch now
 const html = path.join(OUT, "app.html");
-fs.writeFileSync(html, fs.readFileSync(html, "utf8").replace(/<link rel="modulepreload" href="js\/(?!app\.js)[^"]+">/g, ""));
+fs.writeFileSync(html, fs.readFileSync(html, "utf8").replace(/<link rel="modulepreload" href="\/?js\/(?!app\.js)[^"]+">/g, ""));
 const out = Object.entries(r.metafile.outputs).map(([f, o]) => [f, o.bytes]), total = out.reduce((t, [, b]) => t + b, 0), main = out.find(([f]) => /app\.js$/.test(f));
 console.log(`Built ${OUT}/ in ${Date.now() - t0} ms: main ${Math.round(main[1] / 1024)} KB, ${out.length - 1} on-demand pieces, ${Math.round(total / 1024)} KB of JavaScript in all.`);
